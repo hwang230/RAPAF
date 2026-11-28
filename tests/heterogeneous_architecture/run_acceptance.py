@@ -16,6 +16,8 @@ import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "src" / "experiments" / "heterogeneous_architecture" / "run_dsp.py"
+if not CONFIG.is_file():
+    CONFIG = ROOT / "configs" / "heterogeneous_architecture" / "run_dsp.py"
 
 
 def run(gem5, root, name, *args, expect_success=True):
@@ -52,6 +54,8 @@ def successful(summary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gem5", type=pathlib.Path, required=True)
+    parser.add_argument("--smoke", action="store_true",
+                        help="run only the SimpleMemory crossbar scenario")
     parser.add_argument("--keep-output", action="store_true")
     args = parser.parse_args()
     if not args.gem5.is_file():
@@ -61,13 +65,15 @@ def main():
     root = pathlib.Path(temporary.name)
     try:
         direct = run(
-            args.gem5, root, "config-a", "--connection", "xbar",
+            args.gem5, root, "config-a", "--connection", "xbar", "--memory", "simple",
             "--num-blocks", "2",
             "--max-outstanding", "1",
         )
         successful(direct)
         assert direct["connection"] == "xbar"
         assert direct["requests"]["peak_outstanding"] == 1
+        if args.smoke:
+            return
 
         backpressure = run(
             args.gem5, root, "backpressure", "--connection", "xbar",
