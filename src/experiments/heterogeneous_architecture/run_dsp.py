@@ -46,7 +46,11 @@ from m5.objects import (
 from m5.util.convert import toMemorySize
 
 from experiment_config import apply_manifest, load_manifest, resolved_manifest
-from interconnects import CreditBasedChipletInterconnect, NoncoherentXBarInterconnect
+from interconnects import (
+    CreditBasedChipletInterconnect,
+    NaiveChipletInterconnect,
+    NoncoherentXBarInterconnect,
+)
 from memory_targets import (
     HBM2Target,
     SimpleMemoryTarget,
@@ -79,7 +83,7 @@ def arguments():
                         default="simple")
     parser.add_argument(
         "--connection",
-        choices=("xbar", "chiplet_star", "chiplet_mesh"),
+        choices=("xbar", "chiplet_naive", "chiplet_star", "chiplet_mesh"),
         default="xbar",
     )
     parser.add_argument("--mem-size", default="16MiB")
@@ -319,6 +323,23 @@ def build_system(args):
         interconnect.build(system)
         for name in enabled:
             getattr(system, name).port = interconnect.xbar.cpu_side_ports
+        interconnect.connect_downstream(target.upstream_port)
+    elif args.connection == "chiplet_naive":
+        options = args.interconnect_options
+        interconnect = NaiveChipletInterconnect(
+            width=int(options.get("width", 16)),
+            frontend_latency=int(options.get("frontend_latency", 1)),
+            forward_latency=int(options.get("forward_latency", 1)),
+            response_latency=int(options.get("response_latency", 1)),
+            link_delay=options.get("link_delay", "5ns"),
+            link_bandwidth=options.get("link_bandwidth", "16GiB/s"),
+            req_queue_size=int(options.get("req_queue_size", 16)),
+            resp_queue_size=int(options.get("resp_queue_size", 16)),
+            flow_control=options.get("flow_control", "none"),
+        )
+        interconnect.build(system)
+        for name in enabled:
+            getattr(system, name).port = interconnect.cpu_side_ports
         interconnect.connect_downstream(target.upstream_port)
     else:
         options = args.interconnect_options
