@@ -12,6 +12,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+from contextlib import nullcontext
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -45,10 +46,52 @@ def run(gem5, root, name, *args, expect_success=True):
 def successful(summary):
     requests = summary["requests"]
     assert summary["verification_passed"], summary
-    assert requests["accepted"] == requests["completed"], requests
+    assert 0 < requests["accepted"] == requests["completed"], requests
+    assert requests["init_accepted"] == requests["init_completed"]
     assert requests["work_reads_accepted"] == requests["work_reads_completed"]
     assert requests["work_writes_accepted"] == requests["work_writes_completed"]
     assert requests["verify_accepted"] == requests["verify_completed"]
+    latency = summary["latency_ticks"]
+    for direction in ("read", "write"):
+        p50, p95, p99, worst = (latency[f"{stat}_{direction}"]
+                               for stat in ("p50", "p95", "p99", "max"))
+        assert 0 < p50 <= p95 <= p99 <= worst, (direction, latency)
+
+
+def compare_memory_bandwidth(gem5, root):
+    # Keep background DSP and MCU traffic short and leave headroom in the xbar.
+    reads, writes, blocks = 256, 32, 32
+    manifest = {
+        "connection": "xbar",
+        "num_blocks": 2,
+        "interconnect": {"width": 64},
+        "initiators": {"npu": {
+            "num_blocks": blocks,
+            "input_base": 0x100000,
+            "output_base": 0x200000,
+            "read_burst_count": reads,
+            "write_burst_count": writes,
+            "request_spacing": "1ps",
+            "max_outstanding": 64,
+        }},
+    }
+    config = root / "memory-bandwidth.json"
+    config.write_text(json.dumps(manifest), encoding="utf-8")
+    bandwidth = {}
+    for memory in ("ddr4", "hbm2"):
+        scenario = f"{memory}-bandwidth"
+        dsp = run(gem5, root, scenario, "--memory", memory, "--config", str(config))
+        successful(dsp)
+        npu = json.loads((root / scenario / "npu_summary.json").read_text(encoding="utf-8"))
+        successful(npu)
+        assert npu["backend"] == memory, npu["backend"]
+        assert npu["requests"]["work_reads_completed"] == reads * blocks, npu["requests"]
+        assert npu["requests"]["work_writes_completed"] == writes * blocks, npu["requests"]
+        assert npu["requests"]["peak_outstanding"] > 8, npu["requests"]
+        bandwidth[memory] = npu["payload"]["bandwidth_Bps"] / 1e9
+    print(f"NPU payload bandwidth in GB/s: DDR4 {bandwidth['ddr4']:.3f}, "
+          f"HBM2 {bandwidth['hbm2']:.3f}")
+    assert 0 < bandwidth["ddr4"] < bandwidth["hbm2"], bandwidth
 
 
 def main():
@@ -61,9 +104,13 @@ def main():
     if not args.gem5.is_file():
         parser.error(f"not a file: {args.gem5}")
 
-    temporary = tempfile.TemporaryDirectory(prefix="gem5-heterogeneous-architecture-")
-    root = pathlib.Path(temporary.name)
-    try:
+    prefix = "gem5-heterogeneous-architecture-"
+    output = (nullcontext(tempfile.mkdtemp(prefix=prefix)) if args.keep_output
+              else tempfile.TemporaryDirectory(prefix=prefix))
+    with output as directory:
+        root = pathlib.Path(directory)
+        if args.keep_output:
+            print(f"Acceptance output: {root}", flush=True)
         direct = run(
             args.gem5, root, "config-a", "--connection", "xbar", "--memory", "simple",
             "--num-blocks", "2",
@@ -142,30 +189,24 @@ def main():
             r"outstanding=\d+, waiting for retry=(yes|no)", timeout.stdout
         )
 
-        for kernel in ("convolution", "attention", "gemm", "rnn"):
-            outdir = root / kernel
-            outdir.mkdir()
-            command = [
-                str(args.gem5), f"--outdir={outdir}", str(CONFIG),
-                "--num-blocks", "2", "--workload", "ai_kernel",
-                "--kernel", kernel,
-            ]
-            completed = subprocess.run(command, text=True, capture_output=True)
-            if completed.returncode:
-                raise AssertionError(
-                    f"{kernel} failed ({completed.returncode}):\n"
-                    f"{completed.stdout}\n{completed.stderr}"
+        for memory in ("simple", "ddr4", "hbm2"):
+            kernels = ("convolution", "gemm")
+            if memory == "simple":
+                kernels += ("attention", "rnn")
+            for kernel in kernels:
+                scenario = f"{kernel}-{memory}"
+                dsp = run(
+                    args.gem5, root, scenario, "--num-blocks", "2", "--memory", memory,
+                    "--connection", "xbar", "--workload", "ai_kernel", "--kernel", kernel,
                 )
-            with (outdir / "npu_summary.json").open() as handle:
-                npu = json.load(handle)
-            successful(npu)
-            assert npu["traffic_style"] == kernel
-    finally:
-        if args.keep_output:
-            print(root)
-            temporary.cleanup = lambda: None
-        else:
-            temporary.cleanup()
+                successful(dsp)
+                with (root / scenario / "npu_summary.json").open() as handle:
+                    npu = json.load(handle)
+                successful(npu)
+                assert npu["traffic_style"] == kernel, npu["traffic_style"]
+                assert npu["backend"] == memory, npu["backend"]
+
+        compare_memory_bandwidth(args.gem5, root)
 
 
 if __name__ == "__main__":

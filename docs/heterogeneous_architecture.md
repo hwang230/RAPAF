@@ -190,10 +190,14 @@ python3 tests/heterogeneous_architecture/run_acceptance.py \
   --gem5 build/Garnet_standalone/gem5.opt
 ```
 
-The suite checks Configuration A data correctness, phase totals, backpressure/retry,
-outstanding-limit behavior, latency sensitivity, invalid inputs, and the watchdog.
-It checks DDR4 completion and verifies that both HBM2 pseudo-channels serve reads
-through the crossbar.
+The suite checks data verification, accepted and completed request counts,
+backpressure and retries, outstanding limits, latency sensitivity, invalid
+inputs, and the watchdog. It runs Convolution and GEMM on all three memory
+targets and checks read and write latency percentile ordering. The HBM2 case
+checks for read bursts on both pseudo-channels. A second pair of runs compares
+measured NPU payload bandwidth for DDR4 and HBM2 under the same workload and
+crossbar settings. Use `--keep-output` to retain the summaries and native gem5
+statistics.
 
 ## Limits
 
