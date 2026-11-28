@@ -92,6 +92,18 @@ def main():
         successful(ddr)
         assert ddr["requests"]["peak_outstanding"] > 1
 
+        hbm = run(
+            args.gem5, root, "hbm2", "--memory", "hbm2", "--connection", "xbar",
+            "--num-blocks", "3", "--max-outstanding", "8", "--request-spacing", "1ps",
+        )
+        successful(hbm)
+        with (root / "hbm2" / "memory_metrics.json").open() as handle:
+            channels = json.load(handle)["memory_systems"]["hbm2"]["pseudo_channels"]
+        for name in ("dram", "dram_2"):
+            reads = channels[name]["dram"]["read_bursts"]
+            assert reads["supported"] and reads["value"] > 0, (name, reads)
+            assert reads["native_stat"] == f"system.memory.{name}.readBursts", reads
+
         fast = run(
             args.gem5, root, "fast", "--num-blocks", "2",
             "--simple-latency", "10ns",
