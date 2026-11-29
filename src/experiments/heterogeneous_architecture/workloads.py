@@ -13,6 +13,7 @@ ROLES = ("dsp", "npu", "mcu")
 KERNELS = ("convolution", "attention", "gemm", "rnn")
 WORKLOADS = ("synthetic", "ai_kernel")
 CONFIGURATIONS = ("config_a",)
+PRESET_SIZES = ("small", "medium", "large")
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,74 @@ REQUEST_BYTES = 64
 NPU_PEAK_FLOPS = 1_000_000_000_000  # common 1-TFLOP/s timing assumption
 DEFAULT_AI_BASE = 0x100000  # 1 MiB offset, strictly above DSP/MCU regions
 DEFAULT_STREAM_ALIGN = 0x1000  # 4 KiB page alignment between tensor streams
+
+
+# Named size presets for Convolution and GEMM.
+# - "small": exact Progress Report 3 baseline configurations.
+# - "medium": sustained mid-scale workloads with max_outstanding=16 (Little's Law
+#   concurrency target for saturating 16 GB/s crossbar / DDR4).
+# - "large": sustained ResNet-18 conv2_x / macro-tiled GEMM workloads with
+#   max_outstanding=32 that fit within the default 16 MiB address space while
+#   pushing crossbar, chiplet, DDR4, and HBM2 memory bandwidth.
+CONVOLUTION_PRESETS = {
+    "small": dict(
+        height=31,
+        width=32,
+        cin=24,
+        cout=32,
+        kernel=3,
+        tile=16,
+        max_outstanding=8,
+        request_spacing="1ns",
+    ),
+    "medium": dict(
+        height=32,
+        width=32,
+        cin=64,
+        cout=64,
+        kernel=3,
+        tile=16,
+        max_outstanding=16,
+        request_spacing="1ns",
+    ),
+    "large": dict(
+        height=56,
+        width=56,
+        cin=64,
+        cout=64,
+        kernel=3,
+        tile=16,
+        max_outstanding=32,
+        request_spacing="1ns",
+    ),
+}
+
+GEMM_PRESETS = {
+    "small": dict(
+        m=128,
+        n=128,
+        k=120,
+        tile=16,
+        max_outstanding=8,
+        request_spacing="1ns",
+    ),
+    "medium": dict(
+        m=256,
+        n=256,
+        k=256,
+        tile=16,
+        max_outstanding=16,
+        request_spacing="1ns",
+    ),
+    "large": dict(
+        m=512,
+        n=512,
+        k=256,
+        tile=32,
+        max_outstanding=32,
+        request_spacing="1ns",
+    ),
+}
 
 
 def _ceil_div(numerator, denominator):
@@ -221,6 +290,17 @@ def compute_stream_layout(
         output_end=output_end,
         required_memory_bytes=output_end,
     )
+
+
+def _resolve_preset(kernel_name, presets, preset):
+    if preset is None:
+        return {}
+    if preset not in presets:
+        valid = ", ".join(PRESET_SIZES)
+        raise ValueError(
+            f"unknown {kernel_name} preset: {preset!r} (expected one of: {valid})"
+        )
+    return dict(presets[preset])
 
 
 def _convolution_defaults():
