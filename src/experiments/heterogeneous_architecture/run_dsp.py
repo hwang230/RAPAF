@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import sys
+from math import gcd
 
 import m5
 from m5.objects import (
@@ -144,6 +145,17 @@ def profiles_for_args(args):
     return resolve_profiles(args.workload_type, args.kernel, overrides)
 
 
+def fits_hbm2_stripe(start, request_size, steps):
+    stripe = HBM2Target.interleave_bytes
+    offsets = {start % stripe}
+    for stride, count in steps:
+        # Check one cycle of offsets at most, even for long workloads.
+        period = stripe // gcd(stripe, stride)
+        offsets = {(offset + index * stride) % stripe
+                   for offset in offsets for index in range(min(count, period))}
+    return max(offsets) + request_size <= stripe
+
+
 def validate(args):
     if args.configuration not in CONFIGURATIONS:
         raise ValueError("unsupported hardware configuration")
@@ -188,23 +200,25 @@ def validate(args):
                     (profile.reads_per_block + streams - 1 - index) // streams
                     for index in range(streams)
                 ]
-            ends = []
-            for base, requests in zip(bases, stream_counts):
-                if requests:
-                    ends.append(base + (blocks - 1) * profile.region_size
-                                + (requests - 1) * profile.stride
-                                + profile.request_size)
-                else:
-                    ends.append(base)
-            output_end = (profile.output_base + (blocks - 1) * profile.region_size
-                          + (profile.writes_per_block - 1) * profile.stride
-                          + profile.request_size)
+            counts = stream_counts + [profile.writes_per_block]
+            block_steps = ((profile.region_size, blocks),)
+            request_stride = profile.stride
         else:
-            ends = [profile.input_base + blocks * profile.reads_per_block
-                    * profile.request_size]
-            output_end = (profile.output_base + blocks * profile.writes_per_block
-                          * profile.request_size)
-        ranges = list(zip(bases, ends)) + [(profile.output_base, output_end)]
+            counts = [blocks * profile.reads_per_block,
+                      blocks * profile.writes_per_block]
+            block_steps = ()
+            request_stride = profile.request_size
+        ranges = []
+        for start, count in zip(bases + [profile.output_base], counts):
+            steps = block_steps + ((request_stride, count),)
+            end = start
+            if count:
+                end += profile.request_size + sum((n - 1) * stride for stride, n in steps)
+            if (args.memory == HBM2Target.stable_name and count > 0
+                    and not fits_hbm2_stripe(start, profile.request_size, steps)):
+                raise ValueError(f"{name}: HBM2 requests must fit within a single "
+                                 f"{HBM2Target.interleave_bytes}-byte stripe")
+            ranges.append((start, end))
         for index, (start, end) in enumerate(ranges):
             if end > memory_size:
                 raise ValueError(f"{name}: memory range does not contain workload regions")

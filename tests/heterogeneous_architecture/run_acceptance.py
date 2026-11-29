@@ -58,6 +58,27 @@ def successful(summary):
         assert 0 < p50 <= p95 <= p99 <= worst, (direction, latency)
 
 
+def check_hbm2_request_validation(gem5, root):
+    wide = {"cache_line_size": 128, "num_blocks": 2,
+            "initiators": {"dsp": {"request_size": 128, "stride": 128}}}
+    for name, manifest in (
+        ("wide-request", wide),
+        ("strided-request", {"workload": {"type": "ai_kernel", "kernel": "gemm"},
+                             "initiators": {"npu": {"num_blocks": 2, "stride": 96}}}),
+        ("strided-block", {"workload": {"type": "ai_kernel", "kernel": "gemm"},
+                           "initiators": {"npu": {"num_blocks": 2, "region_size": 4128}}}),
+    ):
+        config = root / f"{name}.json"
+        config.write_text(json.dumps(manifest), encoding="utf-8")
+        if name == "wide-request":
+            successful(run(gem5, root, "ddr4-wide-request", "--memory", "ddr4",
+                           "--config", str(config)))
+        invalid = run(gem5, root, f"hbm2-{name}", "--memory", "hbm2",
+                      "--config", str(config), expect_success=False)
+        assert invalid.returncode == 2, invalid.stderr
+        assert "HBM2 requests must fit within a single 64-byte stripe" in invalid.stderr
+
+
 def compare_memory_bandwidth(gem5, root):
     # Keep background DSP and MCU traffic short and leave headroom in the xbar.
     reads, writes, blocks = 256, 32, 32
@@ -150,6 +171,7 @@ def main():
             reads = channels[name]["dram"]["read_bursts"]
             assert reads["supported"] and reads["value"] > 0, (name, reads)
             assert reads["native_stat"] == f"system.memory.{name}.readBursts", reads
+        check_hbm2_request_validation(args.gem5, root)
 
         fast = run(
             args.gem5, root, "fast", "--num-blocks", "2",
