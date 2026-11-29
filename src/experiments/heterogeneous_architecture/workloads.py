@@ -772,8 +772,85 @@ KERNEL_DEFAULTS = {
 }
 
 
-def profile_for_role(role, workload="synthetic", kernel=None, **overrides):
-    """Build one role profile for a workload in Configuration A."""
+def _pop_aliased(mapping, canonical, aliases):
+    found = []
+    for key in (canonical, *aliases):
+        if key in mapping:
+            found.append((key, mapping.pop(key)))
+    if not found:
+        return None
+    first_key, first_val = found[0]
+    for other_key, other_val in found[1:]:
+        if other_val != first_val:
+            raise ValueError(
+                f"conflicting overrides for {canonical}: "
+                f"{first_key}={first_val!r} vs {other_key}={other_val!r}"
+            )
+    return first_val
+
+
+_SHARED_BUILDER_KEYS = (
+    "element_bytes",
+    "request_size",
+    "stride",
+    "request_spacing",
+    "max_outstanding",
+    "idle_gap",
+    "payload_seed",
+    "peak_flops",
+    "base_addr",
+    "cache_line_size",
+    "stream_align",
+)
+
+
+def _build_dynamic_kernel_profile(kernel, overrides):
+    remaining = dict(overrides)
+    preset = _pop_aliased(remaining, "preset", ("size",))
+
+    builder_kwargs = {}
+    if preset is not None:
+        builder_kwargs["preset"] = preset
+    for key in _SHARED_BUILDER_KEYS:
+        if key in remaining:
+            builder_kwargs[key] = remaining.pop(key)
+
+    if kernel == "convolution":
+        alias_map = (
+            ("height", ("dimension0",)),
+            ("width", ("dimension1",)),
+            ("cin", ("channels_in", "dimension2")),
+            ("cout", ("channels_out", "output_channels")),
+            ("kernel", ("kernel_size", "filter_size")),
+            ("tile", ("tile_size",)),
+            ("tile_cout", ()),
+            ("conv_stride", ()),
+        )
+        for canonical, aliases in alias_map:
+            value = _pop_aliased(remaining, canonical, aliases)
+            if value is not None:
+                builder_kwargs[canonical] = value
+        return build_convolution_profile(**builder_kwargs, **remaining)
+
+    if kernel == "gemm":
+        alias_map = (
+            ("m", ("dimension0",)),
+            ("n", ("dimension1",)),
+            ("k", ("dimension2",)),
+            ("tile", ("tile_size",)),
+            ("tile_m", ()),
+            ("tile_n", ()),
+        )
+        for canonical, aliases in alias_map:
+            value = _pop_aliased(remaining, canonical, aliases)
+            if value is not None:
+                builder_kwargs[canonical] = value
+        return build_gemm_profile(**builder_kwargs, **remaining)
+
+    return _profile("npu", KERNEL_DEFAULTS[kernel], remaining)
+
+
+def _resolve_role_profile(role, workload, kernel, overrides):
     if role not in ROLES:
         raise ValueError(f"unknown initiator role: {role}")
     if workload not in WORKLOADS:
@@ -782,7 +859,14 @@ def profile_for_role(role, workload="synthetic", kernel=None, **overrides):
         return _profile(role, ROLE_DEFAULTS[role], overrides)
     if kernel not in KERNELS:
         raise ValueError(f"unknown AI kernel: {kernel}")
+    if kernel in ("convolution", "gemm"):
+        return _build_dynamic_kernel_profile(kernel, overrides)
     return _profile(role, KERNEL_DEFAULTS[kernel], overrides)
+
+
+def profile_for_role(role, workload="synthetic", kernel=None, **overrides):
+    """Build one role profile for a workload in Configuration A."""
+    return _resolve_role_profile(role, workload, kernel, overrides)
 
 
 def profile_for_agent(agent, **overrides):
@@ -792,14 +876,23 @@ def profile_for_agent(agent, **overrides):
     return profile_for_role(agent, **overrides)
 
 
-def resolve_profiles(workload="synthetic", kernel=None, initiators=None):
+def resolve_profiles(workload="synthetic", kernel=None, initiators=None, preset=None):
     """Return role profiles for the fixed DSP+NPU+MCU Configuration A."""
     initiators = initiators or {}
     unknown = set(initiators) - set(ROLES)
     if unknown:
         raise ValueError("unknown initiator roles: " + ", ".join(sorted(unknown)))
-    return {
-        role: profile_for_role(role, workload, kernel,
-                               **dict(initiators.get(role, {})))
-        for role in ROLES
-    }
+    resolved = {}
+    for role in ROLES:
+        role_overrides = dict(initiators.get(role, {}))
+        if (
+            preset is not None
+            and role == "npu"
+            and workload == "ai_kernel"
+            and kernel in ("convolution", "gemm")
+            and "preset" not in role_overrides
+            and "size" not in role_overrides
+        ):
+            role_overrides["preset"] = preset
+        resolved[role] = _resolve_role_profile(role, workload, kernel, role_overrides)
+    return resolved
