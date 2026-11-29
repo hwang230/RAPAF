@@ -445,6 +445,142 @@ def _convolution_profile_dict(
     )
 
 
+def _gemm_profile_dict(
+    m=128,
+    n=128,
+    k=120,
+    tile=16,
+    *,
+    preset=None,
+    tile_m=None,
+    tile_n=None,
+    element_bytes=ELEMENT_BYTES,
+    request_size=REQUEST_BYTES,
+    stride=None,
+    request_spacing="1ns",
+    max_outstanding=8,
+    idle_gap="0ns",
+    payload_seed=0x6D,
+    peak_flops=NPU_PEAK_FLOPS,
+    base_addr=DEFAULT_AI_BASE,
+    cache_line_size=REQUEST_BYTES,
+    stream_align=DEFAULT_STREAM_ALIGN,
+):
+    _require_positive_int("m", m)
+    _require_positive_int("n", n)
+    _require_positive_int("k", k)
+    _require_positive_int("tile", tile)
+    _require_positive_int("element_bytes", element_bytes)
+    _require_positive_int("request_size", request_size)
+    _require_positive_int("max_outstanding", max_outstanding)
+    _require_positive_int("peak_flops", peak_flops)
+
+    tile_m = tile if tile_m is None else _require_positive_int("tile_m", tile_m)
+    tile_n = tile if tile_n is None else _require_positive_int("tile_n", tile_n)
+    stride = request_size if stride is None else _require_positive_int("stride", stride)
+
+    # 1. Packet counts per tile: how many 64-byte read/write requests one tile sends.
+    a_elements = tile_m * k
+    b_elements = k * tile_n
+    c_elements = tile_m * tile_n
+
+    a_reads = _requests_for(a_elements, element_bytes, request_size)
+    b_reads = _requests_for(b_elements, element_bytes, request_size)
+    writes = _requests_for(c_elements, element_bytes, request_size)
+
+    # 2. Tile count: how many tiles (work_blocks) the NPU repeats to finish C[M, N].
+    output_tiles = _ceil_div(m, tile_m) * _ceil_div(n, tile_n)
+
+    # 3. Simulated compute pause: how long the NPU waits between reading and writing.
+    # tile_m*tile_n -> num of output pixels
+    # 2*k -> flops per output pixel
+    flops = 2 * tile_m * tile_n * k
+    compute_delay_ns = _compute_delay_ns(flops, peak_flops)
+
+    # 4. Memory addresses: non-overlapping A, B, and C zones in RAM.
+    layout = compute_stream_layout(
+        input_reads=a_reads,
+        aux_reads=b_reads,
+        writes=writes,
+        work_blocks=output_tiles,
+        request_size=request_size,
+        stride=stride,
+        base_addr=base_addr,
+        cache_line_size=cache_line_size,
+        stream_align=stream_align,
+    )
+
+    # reads and writes PER TILE
+    tile_payload_bytes = (a_reads + b_reads + writes) * request_size
+    total_work_reads = output_tiles * (a_reads + b_reads)
+    total_work_writes = output_tiles * writes
+    total_payload_bytes = (total_work_reads + total_work_writes) * request_size
+
+    traffic_model = {
+        "element_bytes": element_bytes,
+        "A_shape": [m, k],
+        "B_shape": [k, n],
+        "C_shape": [m, n],
+        "tile_shape": [tile_m, tile_n, tile],
+        "nominal_input_bytes": (m * k + k * n) * element_bytes,
+        "A_tile_elements": a_elements,
+        "B_tile_elements": b_elements,
+        "C_tile_elements": c_elements,
+        "A_tile_requests": a_reads,
+        "B_tile_requests": b_reads,
+        "C_tile_requests": writes,
+        "npu_blocks": output_tiles,
+        "total_work_reads": total_work_reads,
+        "total_work_writes": total_work_writes,
+        "total_payload_bytes": total_payload_bytes,
+        "flops_per_tile": flops,
+        "total_flops": flops * output_tiles,
+        "operational_intensity_flops_per_byte": flops / tile_payload_bytes,
+        "peak_flops_per_second": peak_flops,
+        "required_memory_bytes": layout["required_memory_bytes"],
+        "cross_tile_reuse": "none; each output tile reloads A and B tiles",
+    }
+    if preset is not None:
+        traffic_model["preset"] = preset
+
+    return dict(
+        read_streams=("A_tile", "B_tile"),
+        write_streams=("C_tile",),
+        input_base=layout["input_base"],
+        aux_base=layout["aux_base"],
+        state_base=layout["state_base"],
+        output_base=layout["output_base"],
+        region_size=layout["region_size"],
+        request_size=request_size,
+        stride=stride,
+        burst_count=a_reads + b_reads,
+        read_burst_count=a_reads + b_reads,
+        write_burst_count=writes,
+        # 5. Injection aggressiveness: pacing and max in-flight requests on the interconnect.
+        request_spacing=request_spacing,
+        max_outstanding=max_outstanding,
+        compute_delay=f"{compute_delay_ns}ns",
+        idle_gap=idle_gap,
+        payload_seed=payload_seed,
+        traffic_style="gemm",
+        dimension0=m,
+        dimension1=n,
+        dimension2=k,
+        kernel_size=1,
+        heads=1,
+        tile_size=tile,
+        input_reads_per_block=a_reads,
+        aux_reads_per_block=b_reads,
+        work_blocks=output_tiles,
+        traffic_formula=(
+            "FP16 GEMM C[M,N]=A[M,K]B[K,N]: per output tile read "
+            "A[Tm,K] and B[K,Tn], then write C[Tm,Tn]; A/B are reloaded for "
+            "each output tile (no cross-tile cache reuse)."
+        ),
+        traffic_model=traffic_model,
+    )
+
+
 def _resolve_preset(kernel_name, presets, preset):
     if preset is None:
         return {}
@@ -512,47 +648,64 @@ def build_convolution_profile(
     return _profile("npu", defaults, overrides)
 
 
+def build_gemm_profile(
+    m=None,
+    n=None,
+    k=None,
+    tile=None,
+    *,
+    preset=None,
+    tile_m=None,
+    tile_n=None,
+    element_bytes=ELEMENT_BYTES,
+    request_size=REQUEST_BYTES,
+    stride=None,
+    request_spacing=None,
+    max_outstanding=None,
+    idle_gap="0ns",
+    payload_seed=0x6D,
+    peak_flops=NPU_PEAK_FLOPS,
+    base_addr=DEFAULT_AI_BASE,
+    cache_line_size=REQUEST_BYTES,
+    stream_align=DEFAULT_STREAM_ALIGN,
+    **overrides,
+):
+    """Build a dynamically parameterized FP16 GEMM WorkloadProfile."""
+    base = dict(GEMM_PRESETS["small"])
+    base.update(_resolve_preset("gemm", GEMM_PRESETS, preset))
+
+    params = dict(
+        m=base["m"] if m is None else m,
+        n=base["n"] if n is None else n,
+        k=base["k"] if k is None else k,
+        tile=base["tile"] if tile is None else tile,
+        preset=preset,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        element_bytes=element_bytes,
+        request_size=request_size,
+        stride=stride,
+        request_spacing=(base["request_spacing"] if request_spacing is None
+                         else request_spacing),
+        max_outstanding=(base["max_outstanding"] if max_outstanding is None
+                         else max_outstanding),
+        idle_gap=idle_gap,
+        payload_seed=payload_seed,
+        peak_flops=peak_flops,
+        base_addr=base_addr,
+        cache_line_size=cache_line_size,
+        stream_align=stream_align,
+    )
+    defaults = _gemm_profile_dict(**params)
+    return _profile("npu", defaults, overrides)
+
+
 def _convolution_defaults():
     return _convolution_profile_dict()
 
 
 def _gemm_defaults():
-    m = n = 128
-    k = 120
-    tile = 16
-    a_elements = tile * k
-    b_elements = k * tile
-    c_elements = tile * tile
-    a_reads, b_reads = _requests_for(a_elements), _requests_for(b_elements)
-    writes = _requests_for(c_elements)
-    output_tiles = _ceil_div(m, tile) * _ceil_div(n, tile)
-    flops = 2 * tile * tile * k
-    return dict(
-        read_streams=("A_tile", "B_tile"), write_streams=("C_tile",),
-        input_base=0x400000, aux_base=0x500000, state_base=0x600000,
-        output_base=0x600000, region_size=0x1000,
-        request_size=REQUEST_BYTES, stride=REQUEST_BYTES,
-        burst_count=a_reads + b_reads, read_burst_count=a_reads + b_reads,
-        write_burst_count=writes, request_spacing="1ns", max_outstanding=8,
-        compute_delay=f"{_compute_delay_ns(flops)}ns", idle_gap="0ns",
-        payload_seed=0x6D, traffic_style="gemm",
-        dimension0=m, dimension1=n, dimension2=k, kernel_size=1,
-        heads=1, tile_size=tile, input_reads_per_block=a_reads,
-        aux_reads_per_block=b_reads, work_blocks=output_tiles,
-        traffic_formula="FP16 GEMM C[M,N]=A[M,K]B[K,N]: per output tile read "
-            "A[Tm,K] and B[K,Tn], then write C[Tm,Tn]; A/B are reloaded for "
-            "each output tile (no cross-tile cache reuse).",
-        traffic_model={
-            "element_bytes": ELEMENT_BYTES, "A_shape": [m, k], "B_shape": [k, n],
-            "C_shape": [m, n], "tile_shape": [tile, tile, tile],
-            "nominal_input_bytes": (m * k + k * n) * ELEMENT_BYTES,
-            "A_tile_elements": a_elements, "B_tile_elements": b_elements,
-            "C_tile_elements": c_elements, "A_tile_requests": a_reads,
-            "B_tile_requests": b_reads, "C_tile_requests": writes,
-            "npu_blocks": output_tiles, "flops_per_tile": flops,
-            "peak_flops_per_second": NPU_PEAK_FLOPS,
-            "cross_tile_reuse": "none; each output tile reloads A and B tiles",
-        })
+    return _gemm_profile_dict()
 
 
 def _attention_defaults():
