@@ -104,18 +104,123 @@ ROLE_DEFAULTS = {
 ELEMENT_BYTES = 2  # FP16 traffic model
 REQUEST_BYTES = 64
 NPU_PEAK_FLOPS = 1_000_000_000_000  # common 1-TFLOP/s timing assumption
+DEFAULT_AI_BASE = 0x100000  # 1 MiB offset, strictly above DSP/MCU regions
+DEFAULT_STREAM_ALIGN = 0x1000  # 4 KiB page alignment between tensor streams
 
 
 def _ceil_div(numerator, denominator):
     return (numerator + denominator - 1) // denominator
 
 
-def _requests_for(elements):
-    return _ceil_div(elements * ELEMENT_BYTES, REQUEST_BYTES)
+def _align_up(value, alignment):
+    if alignment <= 0:
+        raise ValueError("alignment must be positive")
+    return _ceil_div(value, alignment) * alignment
 
 
-def _compute_delay_ns(flops):
-    return max(1, _ceil_div(flops * 1_000_000_000, NPU_PEAK_FLOPS))
+def _require_positive_int(name, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _requests_for(elements, element_bytes=ELEMENT_BYTES, request_size=REQUEST_BYTES):
+    return _ceil_div(elements * element_bytes, request_size)
+
+
+def _compute_delay_ns(flops, peak_flops=NPU_PEAK_FLOPS):
+    return max(1, _ceil_div(flops * 1_000_000_000, peak_flops))
+
+
+def compute_stream_layout(
+    input_reads,
+    aux_reads,
+    writes,
+    work_blocks,
+    *,
+    request_size=REQUEST_BYTES,
+    stride=REQUEST_BYTES,
+    base_addr=DEFAULT_AI_BASE,
+    cache_line_size=REQUEST_BYTES,
+    stream_align=DEFAULT_STREAM_ALIGN,
+    state_reads=0,
+):
+    """Compute cache-line aligned, non-overlapping per-stream bases and region_size.
+
+    In SyntheticInitiatorBase, AI-kernel addresses for stream s, block b, and
+    request index i follow:
+        addr = base_s + b * region_size + i * stride
+
+    Choosing region_size >= max_stream_span guarantees that consecutive blocks
+    within every stream never overlap, while sequentially aligning each active
+    stream base guarantees zero inter-stream overlap regardless of workload scale.
+    """
+    _require_positive_int("input_reads", input_reads)
+    _require_positive_int("aux_reads", aux_reads)
+    _require_positive_int("writes", writes)
+    _require_positive_int("work_blocks", work_blocks)
+    _require_positive_int("request_size", request_size)
+    _require_positive_int("stride", stride)
+    _require_positive_int("cache_line_size", cache_line_size)
+    _require_positive_int("stream_align", stream_align)
+    if isinstance(state_reads, bool) or not isinstance(state_reads, int) or state_reads < 0:
+        raise ValueError(f"state_reads must be a non-negative integer, got {state_reads!r}")
+    if isinstance(base_addr, bool) or not isinstance(base_addr, int) or base_addr < 0:
+        raise ValueError(f"base_addr must be a non-negative integer, got {base_addr!r}")
+    if request_size > cache_line_size or cache_line_size % request_size != 0:
+        raise ValueError("request_size must be a positive divisor of cache_line_size")
+    if stride < request_size:
+        raise ValueError("stride must be at least request_size")
+    if stream_align % cache_line_size != 0:
+        raise ValueError("stream_align must be a multiple of cache_line_size")
+    if base_addr % cache_line_size != 0:
+        raise ValueError("base_addr must be cache-line aligned")
+
+    active_counts = [input_reads, aux_reads, writes]
+    if state_reads > 0:
+        active_counts.append(state_reads)
+    max_requests = max(active_counts)
+    min_block_span = (max_requests - 1) * stride + request_size
+    region_size = _align_up(min_block_span, cache_line_size)
+
+    def _stream_extent(req_count):
+        return (work_blocks - 1) * region_size + (req_count - 1) * stride + request_size
+
+    input_base = _align_up(base_addr, stream_align)
+    input_end = input_base + _stream_extent(input_reads)
+
+    aux_base = _align_up(input_end, stream_align)
+    aux_end = aux_base + _stream_extent(aux_reads)
+
+    cursor = aux_end
+    if state_reads > 0:
+        state_base = _align_up(cursor, stream_align)
+        state_end = state_base + _stream_extent(state_reads)
+        cursor = state_end
+    else:
+        state_base = None
+        state_end = None
+
+    output_base = _align_up(cursor, stream_align)
+    output_end = output_base + _stream_extent(writes)
+
+    if state_base is None:
+        # Unused 3rd stream for 2-stream kernels (convolution, gemm); keep it
+        # cache-line aligned without consuming additional address space.
+        state_base = output_base
+
+    return dict(
+        input_base=input_base,
+        aux_base=aux_base,
+        state_base=state_base,
+        output_base=output_base,
+        region_size=region_size,
+        input_end=input_end,
+        aux_end=aux_end,
+        state_end=state_end,
+        output_end=output_end,
+        required_memory_bytes=output_end,
+    )
 
 
 def _convolution_defaults():
