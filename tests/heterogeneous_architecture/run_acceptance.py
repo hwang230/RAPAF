@@ -39,23 +39,28 @@ def run(gem5, root, name, *args, expect_success=True):
         if completed.returncode == 0:
             raise AssertionError(f"{name} unexpectedly succeeded")
         return completed
-    with summary.open() as handle:
-        return json.load(handle)
+    summaries = {}
+    for role, path in (("dsp", summary), ("npu", outdir / "npu_summary.json"),
+                       ("mcu", outdir / "mcu_summary.json")):
+        with path.open() as handle:
+            summaries[role] = json.load(handle)
+        successful(summaries[role], f"{name}/{role}")
+    return summaries
 
 
-def successful(summary):
+def successful(summary, scenario):
     requests = summary["requests"]
-    assert summary["verification_passed"], summary
-    assert 0 < requests["accepted"] == requests["completed"], requests
-    assert requests["init_accepted"] == requests["init_completed"]
-    assert requests["work_reads_accepted"] == requests["work_reads_completed"]
-    assert requests["work_writes_accepted"] == requests["work_writes_completed"]
-    assert requests["verify_accepted"] == requests["verify_completed"]
+    assert summary["verification_passed"], (scenario, summary)
+    assert requests["accepted"] > 0, (scenario, requests)
+    for phase in ("", "init_", "work_reads_", "work_writes_", "verify_"):
+        assert requests[f"{phase}accepted"] == requests[f"{phase}completed"], (
+            scenario, phase, requests
+        )
     latency = summary["latency_ticks"]
     for direction in ("read", "write"):
         p50, p95, p99, worst = (latency[f"{stat}_{direction}"]
                                for stat in ("p50", "p95", "p99", "max"))
-        assert 0 < p50 <= p95 <= p99 <= worst, (direction, latency)
+        assert 0 < p50 <= p95 <= p99 <= worst, (scenario, direction, latency)
 
 
 def check_hbm2_request_validation(gem5, root):
@@ -71,8 +76,8 @@ def check_hbm2_request_validation(gem5, root):
         config = root / f"{name}.json"
         config.write_text(json.dumps(manifest), encoding="utf-8")
         if name == "wide-request":
-            successful(run(gem5, root, "ddr4-wide-request", "--memory", "ddr4",
-                           "--config", str(config)))
+            run(gem5, root, "ddr4-wide-request", "--memory", "ddr4",
+                "--config", str(config))
         invalid = run(gem5, root, f"hbm2-{name}", "--memory", "hbm2",
                       "--config", str(config), expect_success=False)
         assert invalid.returncode == 2, invalid.stderr
@@ -101,10 +106,7 @@ def compare_memory_bandwidth(gem5, root):
     bandwidth = {}
     for memory in ("ddr4", "hbm2"):
         scenario = f"{memory}-bandwidth"
-        dsp = run(gem5, root, scenario, "--memory", memory, "--config", str(config))
-        successful(dsp)
-        npu = json.loads((root / scenario / "npu_summary.json").read_text(encoding="utf-8"))
-        successful(npu)
+        npu = run(gem5, root, scenario, "--memory", memory, "--config", str(config))["npu"]
         assert npu["backend"] == memory, npu["backend"]
         assert npu["requests"]["work_reads_completed"] == reads * blocks, npu["requests"]
         assert npu["requests"]["work_writes_completed"] == writes * blocks, npu["requests"]
@@ -136,8 +138,7 @@ def main():
             args.gem5, root, "config-a", "--connection", "xbar", "--memory", "simple",
             "--num-blocks", "2",
             "--max-outstanding", "1",
-        )
-        successful(direct)
+        )["dsp"]
         assert direct["connection"] == "xbar"
         assert direct["requests"]["peak_outstanding"] == 1
         if args.smoke:
@@ -147,8 +148,7 @@ def main():
             args.gem5, root, "backpressure", "--connection", "xbar",
             "--num-blocks", "2", "--max-outstanding", "8",
             "--request-spacing", "1ps", "--simple-bandwidth", "1GiB/s",
-        )
-        successful(backpressure)
+        )["dsp"]
         assert backpressure["requests"]["retry_callbacks"] > 0
         assert backpressure["requests"]["peak_outstanding"] <= 8
 
@@ -156,15 +156,13 @@ def main():
             args.gem5, root, "ddr4", "--memory", "ddr4",
             "--connection", "xbar", "--num-blocks", "3",
             "--max-outstanding", "8", "--request-spacing", "1ps",
-        )
-        successful(ddr)
+        )["dsp"]
         assert ddr["requests"]["peak_outstanding"] > 1
 
-        hbm = run(
+        run(
             args.gem5, root, "hbm2", "--memory", "hbm2", "--connection", "xbar",
             "--num-blocks", "3", "--max-outstanding", "8", "--request-spacing", "1ps",
         )
-        successful(hbm)
         with (root / "hbm2" / "memory_metrics.json").open() as handle:
             channels = json.load(handle)["memory_systems"]["hbm2"]["pseudo_channels"]
         for name in ("dram", "dram_2"):
@@ -176,13 +174,11 @@ def main():
         fast = run(
             args.gem5, root, "fast", "--num-blocks", "2",
             "--simple-latency", "10ns",
-        )
+        )["dsp"]
         slow = run(
             args.gem5, root, "slow", "--num-blocks", "2",
             "--simple-latency", "100ns",
-        )
-        successful(fast)
-        successful(slow)
+        )["dsp"]
         assert (
             slow["measurement"]["mean_block_ticks"]
             > fast["measurement"]["mean_block_ticks"]
@@ -194,11 +190,10 @@ def main():
         )
         assert "request size" in invalid.stderr
 
-        long_gaps = run(
+        run(
             args.gem5, root, "long-gaps", "--num-blocks", "2",
             "--timeout", "5us", "--compute-delay", "50us", "--idle-gap", "50us",
         )
-        successful(long_gaps)
 
         timeout = run(
             args.gem5, root, "timeout", "--timeout", "50us",
@@ -217,14 +212,10 @@ def main():
                 kernels += ("attention", "rnn")
             for kernel in kernels:
                 scenario = f"{kernel}-{memory}"
-                dsp = run(
+                npu = run(
                     args.gem5, root, scenario, "--num-blocks", "2", "--memory", memory,
                     "--connection", "xbar", "--workload", "ai_kernel", "--kernel", kernel,
-                )
-                successful(dsp)
-                with (root / scenario / "npu_summary.json").open() as handle:
-                    npu = json.load(handle)
-                successful(npu)
+                )["npu"]
                 assert npu["traffic_style"] == kernel, npu["traffic_style"]
                 assert npu["backend"] == memory, npu["backend"]
 
