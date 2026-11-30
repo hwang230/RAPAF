@@ -1,39 +1,41 @@
-# gem5 / GARNET setup
+# gem5 development setup
 
-This project uses the official `gem5` `stable` branch, checked out in
-`gem5/` at commit `f5c5a6e390f55dd5984977815bf9d0bd05da6945` (2026-09-07).
-
-The proposal targets GARNET, so use the small, focused build rather than the
-all-ISA build:
+Use the pinned gem5 revision for reproducible builds. From the directory
+containing `RAPAF/`, create the sibling checkout:
 
 ```sh
-cd /path/to/gem5
-PYTHON_CONFIG="$(command -v python3-config)" \
-  scons build/Garnet_standalone/gem5.opt -j2
+git clone --filter=blob:none --no-checkout https://github.com/gem5/gem5.git gem5 &&
+  git -C gem5 checkout --detach f5c5a6e390f55dd5984977815bf9d0bd05da6945
 ```
-
-This produces `build/Garnet_standalone/gem5.opt`, which includes the
-`Garnet_standalone` Ruby protocol and the synthetic traffic entry point at
-`configs/example/garnet_synth_traffic.py`.
 
 ## Host prerequisites
 
-* C/C++ compiler: Apple Clang 17 is present.
-* Python development headers plus `python3-config`: install a Homebrew Python
-  (3.12+). Point `PYTHON_CONFIG` to its versioned config utility if it is not
-  on `PATH`.
-* SCons 3+: install it directly or run it from a virtual environment.
-* `zlib` and `m4`: required by gem5. They are supplied by macOS/Homebrew on
-  this host; the build will verify them.
-* Protobuf: optional, only needed for trace capture/playback.
-* Boost: optional, only needed for SystemC; Homebrew Boost is already present.
+- Git and `rsync` for checking and syncing the checkout.
+- A C++ compiler and SDK on macOS (Xcode Command Line Tools), or GCC/Clang and
+  development headers on Linux.
+- Python 3 with development headers and `python3-config`, SCons 4, GNU `m4`,
+  and zlib development headers. The macOS SDK supplies zlib.
 
-Homebrew on this Intel macOS host builds packages from source. Once its active
-package transaction has completed, verify the configuration tool with:
+For example, with Homebrew Python 3.13 installed on macOS, run these commands
+from the directory containing `RAPAF/`:
 
 ```sh
-"$(command -v python3-config)" --embed --ldflags --includes
+python3.13 -m venv gem5-venv
+. gem5-venv/bin/activate
+python -m pip install 'scons>=4,<5'
+export PYTHON_CONFIG="$(command -v python3.13-config)"
 ```
 
-Then rerun the focused build command above. The first build is intentionally
-limited to two jobs to avoid memory pressure.
+From `RAPAF/`, build and run the existing crossbar smoke check:
+
+```sh
+./tools/sync_to_gem5.sh --build --smoke
+```
+
+The script uses `build/Garnet_standalone/gem5.opt` on macOS and
+`build/ALL/gem5.opt` on Linux. The build defaults to two parallel jobs. Set
+`GEM5_JOBS` to change the limit. Set `GEM5_ROOT` if your checkout is elsewhere.
+
+The `Garnet_standalone` binary also supports the upstream Ruby synthetic traffic
+example. To run the separate Garnet smoke test, use `tools/run_garnet_smoke.sh`
+with that binary built in the gem5 checkout.
