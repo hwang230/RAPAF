@@ -23,42 +23,31 @@ patches/                                          Optional project-specific gem5
 
 ## Use with gem5
 
-The extension targets gem5 revision `f5c5a6e390f55dd5984977815bf9d0bd05da6945`.
-Clone that revision separately, then copy the extension directories into the
-gem5 checkout while preserving their paths:
+Set up the pinned gem5 checkout and build dependencies using the
+[gem5 setup guide](GEM5_SETUP.md). From `RAPAF/`, sync the extension, build it,
+and verify the SimpleMemory crossbar:
 
 ```sh
-rsync -a src/experiments/heterogeneous_architecture/ /path/to/gem5/configs/heterogeneous_architecture/
-rsync -a src/configuration/configurationA/ \
-  /path/to/gem5/src/configuration/configurationA/
-rsync -a tests/heterogeneous_architecture/ /path/to/gem5/tests/heterogeneous_architecture/
+./tools/sync_to_gem5.sh --build --smoke
 ```
 
-RAPAF is the source of truth for these project files. The `rsync` commands place
-temporary build copies in gem5's expected integration directories; keep those
-copies and generated run files out of the gem5 repository history.
+The script defaults to a sibling `../gem5` checkout. Set `GEM5_ROOT` to use a
+different path. Run it without flags to refresh the sources, or use `--smoke`
+with an existing binary. Make source edits in RAPAF and keep the synced copies
+and generated run files out of the gem5 repository history.
 
-Build the focused gem5 binary from the gem5 checkout:
-
-```sh
-PYTHON_CONFIG=/path/to/gem5-python-config \
-  scons build/Garnet_standalone/gem5.opt -j2
-```
-
-Run Configuration A against SimpleMemory:
+The following commands use the macOS build. On Linux, set `gem5_binary` to
+`../gem5/build/ALL/gem5.opt` instead.
 
 ```sh
-build/Garnet_standalone/gem5.opt \
-  --outdir=out/dsp-direct \
-  configs/heterogeneous_architecture/run_dsp.py \
-  --memory=simple --connection=xbar --max-outstanding=1
+gem5_binary=../gem5/build/Garnet_standalone/gem5.opt
 ```
 
 Run an AI-kernel workload through Configuration A:
 
 ```sh
-build/Garnet_standalone/gem5.opt \
-  --outdir=out/attention-ddr4 configs/heterogeneous_architecture/run_dsp.py \
+"$gem5_binary" --outdir=out/attention-ddr4 \
+  src/experiments/heterogeneous_architecture/run_dsp.py \
   --workload=ai_kernel --kernel=attention \
   --configuration=config_a --connection=xbar --memory=ddr4
 ```
@@ -67,7 +56,7 @@ Run the acceptance suite:
 
 ```sh
 python3 tests/heterogeneous_architecture/run_acceptance.py \
-  --gem5 build/Garnet_standalone/gem5.opt
+  --gem5 "$gem5_binary"
 ```
 
 Generated builds, logs, statistics, caches, and simulation outputs are

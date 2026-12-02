@@ -99,19 +99,21 @@ class SingleChannelDDR5Target(SingleChannelDramTarget):
 
 class HBM2Target(MemoryTarget):
     stable_name = "hbm2"
+    interleave_bytes = 64
 
     def __init__(self, system, memory_range, sample_period="1ms"):
         super().__init__(system, memory_range, sample_period)
-        if memory_range.size() < 2:
-            raise ValueError("HBM2 requires at least a 2-byte address range")
-        half_size = memory_range.size() // 2
-        first_range = AddrRange(memory_range.start, size=half_size)
-        second_range = AddrRange(memory_range.start + half_size,
-                                 size=memory_range.size() - half_size)
-        first = HBM_2000_4H_1x64()
-        second = HBM_2000_4H_1x64()
-        first.range = first_range
-        second.range = second_range
+        start = int(memory_range.start)
+        size = memory_range.size()
+        pair_bytes = 2 * self.interleave_bytes
+        if start % pair_bytes or size < pair_bytes or size % pair_bytes:
+            raise ValueError("HBM2 requires a 128-byte-aligned start and size")
+
+        # HBMCtrl selects the pseudo-channel using address bit 6.
+        range_options = dict(start=start, size=size,
+                             masks=[self.interleave_bytes])
+        first = HBM_2000_4H_1x64(range=AddrRange(**range_options, intlvMatch=0))
+        second = HBM_2000_4H_1x64(range=AddrRange(**range_options, intlvMatch=1))
         self.memory = HBMCtrl(dram=first, dram_2=second)
         system.memory = self.memory
 
@@ -120,7 +122,8 @@ class HBM2Target(MemoryTarget):
         result = super().metadata
         result.update({"interface": "HBM_2000_4H_1x64",
                        "controller": "HBMCtrl", "channels": 1,
-                       "pseudo_channels": 2})
+                       "pseudo_channels": 2,
+                       "interleave_bytes": self.interleave_bytes})
         return result
 
 

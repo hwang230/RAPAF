@@ -124,6 +124,7 @@ class MemoryMetricBundle:
     }
     POWER = {"total_energy": "totalEnergy", "average_power": "averagePower",
              "power_state_time": "pwrStateTime", "total_idle_time": "totalIdleTime"}
+    PSEUDO_CHANNEL_BURSTS = {"read_bursts": "readBursts", "write_bursts": "writeBursts"}
 
     def __init__(self, stable_name, monitor_path=None, target=None):
         self.stable_name = stable_name
@@ -164,10 +165,33 @@ class MemoryMetricBundle:
                     "elapsed_ticks": ((end_tick - start_tick)
                                       if start_tick is not None and end_tick is not None else None),
                     "phase": "MEASURED_TRAFFIC"}
-        return {"common": common, "controller": controller, "dram": dram,
-                "power": power, "interval": interval,
-                "metadata": {"stable_name": self.stable_name,
-                              "monitor_path": self.monitor_path}}
+        bundle = {"common": common, "controller": controller, "dram": dram,
+                  "power": power, "interval": interval,
+                  "metadata": {"stable_name": self.stable_name,
+                               "monitor_path": self.monitor_path}}
+        if self.stable_name in ("hbm2", "hbm"):
+            channels = {}
+            for interface in ("dram", "dram_2"):
+                prefix = f"system.memory.{interface}."
+                scoped = {key: value for key, value in stats.items()
+                          if key.startswith(prefix)}
+                channels[interface] = {
+                    "dram": {
+                        name: _metric(scoped, prefix + native, "native", "DRAM statistic")
+                        for name, native in self.DRAM.items()
+                    } | {
+                        name: _metric(scoped, prefix + native, "bursts", "DRAM bursts")
+                        for name, native in self.PSEUDO_CHANNEL_BURSTS.items()
+                    },
+                    "power": {
+                        name: _metric(scoped, native, "native", "dram_only")
+                        for name, native in self.POWER.items()
+                    },
+                }
+            # The existing top-level DRAM and power views correspond to PC0.
+            bundle.update(channels["dram"])
+            bundle["pseudo_channels"] = channels
+        return bundle
 
 
 def write_metric_outputs(path_json, path_csv, result):
@@ -177,11 +201,23 @@ def write_metric_outputs(path_json, path_csv, result):
         return
     rows = []
     for system, bundle in result.get("memory_systems", {}).items():
-        for module in ("common", "controller", "dram", "power"):
-            for metric, value in bundle.get(module, {}).items():
+        channels = bundle.get("pseudo_channels")
+        groups = [(module, bundle.get(module, {}), None if channels else 0)
+                  for module in ("common", "controller")]
+        if channels:
+            for index, interface in enumerate(("dram", "dram_2")):
+                groups.extend((module, channels[interface][module], index)
+                              for module in ("dram", "power"))
+        else:
+            groups.extend((module, bundle.get(module, {}), 0)
+                          for module in ("dram", "power"))
+        for module, metrics, pseudo_channel in groups:
+            for metric, value in metrics.items():
                 rows.append({"memory_system": system, "channel": "0",
-                             "pseudo_channel": "0", "rank": "0",
-                             "scope": "memory", "module": module,
+                             "pseudo_channel": pseudo_channel,
+                             "rank": "0" if pseudo_channel is not None else None,
+                             "scope": ("pseudo_channel" if channels and pseudo_channel is not None
+                                       else "memory"), "module": module,
                              "metric": metric, **value,
                              "start_tick": bundle.get("interval", {}).get("start_tick"),
                              "end_tick": bundle.get("interval", {}).get("end_tick"),

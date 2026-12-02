@@ -127,6 +127,19 @@ fields, and per-agent/aggregate results. Histogram percentiles are marked as
 estimates. Unsupported metrics are explicit `null` values with
 `supported=false` and a reason, never zero.
 
+`--memory=hbm2` models one physical channel with two 64-bit pseudo-channels
+using gem5's `HBM_2000_4H_1x64` timing preset (2 GT/s per pin, BL4, 32 bytes
+per DRAM burst). `HBMCtrl` uses address bit 6 to select `dram` or `dram_2`,
+alternating pseudo-channels every 64 bytes. The configured address space
+defaults to 16 MiB and is shared evenly by the two interfaces. The preset
+supplies DRAM timing and geometry for this single-channel model. Traffic
+profiles must keep each request within a single 64-byte stripe.
+
+The HBM2 bundle's `pseudo_channels` map exposes each interface's statistics,
+including its native read and write burst counts. The top-level `dram` and
+`power` fields retain the first interface's view. CSV rows identify the two
+interfaces as pseudo-channels `0` and `1`.
+
 To compare histogram bins from several configurations collected in one
 experiment, call `write_configuration_histogram` (or its `write_histogram`
 alias) from `src/experiments/heterogeneous_architecture/metrics.py`:
@@ -177,15 +190,19 @@ python3 tests/heterogeneous_architecture/run_acceptance.py \
   --gem5 build/Garnet_standalone/gem5.opt
 ```
 
-The suite checks Configuration A data correctness, phase totals, backpressure/retry,
-outstanding-limit behavior, DDR4-through-crossbar completion, latency
-sensitivity, invalid inputs, and the watchdog. HBM2 is deliberately deferred:
-this prototype only claims the configurations actually exercised above.
+The suite checks data verification, accepted and completed request counts,
+backpressure and retries, outstanding limits, latency sensitivity, invalid
+inputs, and the watchdog. It runs Convolution and GEMM on all three memory
+targets and checks read and write latency percentile ordering. The HBM2 case
+checks for read bursts on both pseudo-channels. A second pair of runs compares
+measured NPU payload bandwidth for DDR4 and HBM2 under the same workload and
+crossbar settings. Use `--keep-output` to retain the summaries and native gem5
+statistics.
 
 ## Limits
 
 There is no cache/coherence hierarchy, local DSP memory, dashboard, or DSE
-loop. HBM2 and credit-based chiplet interconnect remain future extensions.
+loop. Credit-based chiplet interconnect remains a future extension.
 Native monitor/controller statistics are collected from the completed gem5
 run; the per-agent summary defines the precise measured workload interval,
 while initialization and verification remain separately counted. The packet
