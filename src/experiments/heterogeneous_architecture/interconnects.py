@@ -36,9 +36,86 @@ class NoncoherentXBarInterconnect:
                 "forward_latency": self.forward_latency,
                 "response_latency": self.response_latency}
 
+class NaiveChipletInterconnect:
+    """Die 0 crossbar -> ChipletLink -> die 1 crossbar (no credit flow control).
+
+    The link has a fixed delay, a bandwidth limit and finite queues. When a
+    queue is full it refuses the packet and the sender retries.
+    """
+
+    name = "chiplet_naive"
+
+    def __init__(self, width=16, frontend_latency=1, forward_latency=1,
+                 response_latency=1, link_delay="5ns",
+                 link_bandwidth="16GiB/s", req_queue_size=16,
+                 resp_queue_size=16, flow_control="none"):
+        self.width = width
+        self.frontend_latency = frontend_latency
+        self.forward_latency = forward_latency
+        self.response_latency = response_latency
+        self.link_delay = link_delay
+        self.link_bandwidth = link_bandwidth
+        self.req_queue_size = req_queue_size
+        self.resp_queue_size = resp_queue_size
+        self.flow_control = flow_control
+        self.die0_xbar = None
+        self.die1_xbar = None
+        self.link = None
+
+    def build(self, system):
+        # imported here so that --connection=xbar still works on a gem5
+        # binary that was built without ChipletLink
+        from m5.objects import ChipletLink
+
+        xbar_options = dict(width=self.width,
+                            frontend_latency=self.frontend_latency,
+                            forward_latency=self.forward_latency,
+                            response_latency=self.response_latency)
+        system.die0_xbar = NoncoherentXBar(**xbar_options)
+        system.die1_xbar = NoncoherentXBar(**xbar_options)
+        system.chiplet_link = ChipletLink(
+            link_delay=self.link_delay,
+            link_bandwidth=self.link_bandwidth,
+            req_queue_size=self.req_queue_size,
+            resp_queue_size=self.resp_queue_size,
+            flow_control=self.flow_control)
+
+        
+        system.die0_xbar.mem_side_ports = system.chiplet_link.cpu_side_port
+        system.chiplet_link.mem_side_port = system.die1_xbar.cpu_side_ports
+
+        self.die0_xbar = system.die0_xbar
+        self.die1_xbar = system.die1_xbar
+        self.link = system.chiplet_link
+        return self.die0_xbar
+
+    @property
+    def cpu_side_ports(self):
+        return self.die0_xbar.cpu_side_ports
+
+    def connect_downstream(self, port):
+        self.die1_xbar.mem_side_ports = port
+
+    @property
+    def metadata(self):
+        return {"name": self.name, "type": "NaiveChipletInterconnect",
+                "implementation": "die0 xbar -> ChipletLink -> die1 xbar",
+                "width_bytes": self.width,
+                "frontend_latency": self.frontend_latency,
+                "forward_latency": self.forward_latency,
+                "response_latency": self.response_latency,
+                "link_delay": self.link_delay,
+                "link_bandwidth": self.link_bandwidth,
+                "req_queue_size": self.req_queue_size,
+                "resp_queue_size": self.resp_queue_size,
+                "flow_control": self.flow_control}
 
 class CreditBasedChipletInterconnect:
-    """Timing-modelled credit fabric for topology comparisons.
+    """UNIMPLEMENTED placeholder: this builds a single crossbar, not a chiplet
+    network. Topology and buffer_depth are only recorded as metadata. Do not
+    report its results as chiplet results; use --connection=chiplet_naive.
+
+    Original description: timing-modelled credit fabric for topology comparisons.
 
     The current prototype uses gem5's timing crossbar as the packet switch,
     while exposing the chiplet-level knobs and topology in the resolved
