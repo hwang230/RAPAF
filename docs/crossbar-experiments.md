@@ -1,9 +1,12 @@
-# Crossbar regression and parameter sweeps
+# Crossbar and naive-chiplet regression, sweeps, and suites
 
-The experiment helper in `src/experiments/experiments.py` wraps the existing gem5
-`run_dsp.py` configuration. It uses native DSP/NPU/MCU summaries, the existing
-timing crossbar and memory models, and the existing workload measurement
-window. It does not implement or simulate chiplets.
+The experiment helper in `src/experiments/experiments.py` wraps the gem5
+`run_dsp.py` configuration. It uses native DSP/NPU/MCU summaries, timing
+interconnects (`crossbar` monolithic `NoncoherentXBar` and `chiplet_naive`
+two-die `die0_xbar -> ChipletLink -> die1_xbar`), gem5 memory targets
+(`simple`, `ddr3`, `ddr4`, `ddr5`, `hbm2`), and the existing workload
+measurement window. Unimplemented multi-router / credit-based `architecture: "chiplet"`
+modes remain explicitly rejected.
 
 ## Captured references
 
@@ -61,7 +64,38 @@ python3 src/experiments/experiments.py sweep \
   --manifest experiments/cases/mixed-simple.json \
   --parameter initiators.npu.max_outstanding --values '[1,4,8,16,64]' \
   --output experiments/sweeps/npu-outstanding-delivery
+
+# Expand and validate multi-axis suites (Suite A, B, or C) without launching gem5.
+python3 src/experiments/experiments.py plan-grid \
+  --suite experiments/cases/suite-a.json
+
+# Execute (or conservatively resume) a multi-axis suite and write sweep.csv.
+python3 src/experiments/experiments.py run-grid \
+  --suite experiments/cases/suite-b.json \
+  --output-root experiments/runs/suite-b
+
+# Render suite heatmaps, summary/Pareto dashboards, and editable Excalidraw charts.
+python3 src/experiments/experiments.py plot-grid \
+  --suite experiments/cases/suite-b.json \
+  --results-root experiments/runs/suite-b \
+  --output experiments/plots/suite-b
+
+python3 src/experiments/experiments.py plot-summary \
+  --suite experiments/cases/chiplet-naive-grid-search.json \
+  --results-root experiments/runs/suite-c \
+  --output experiments/plots/suite-c
+
+python3 src/experiments/experiments.py plot-excalidraw \
+  --suite experiments/cases/suite-b.json \
+  --results-root experiments/runs/suite-b \
+  --output experiments/plots/suite-b-excalidraw
 ```
+
+The tracked multi-axis suites in `experiments/cases/` are:
+
+- **`suite-a.json` (15 points):** Monolithic `xbar` across `simple`, `ddr4`, and `hbm2` for `synthetic`, default and `large` `convolution`, and default and `large` `gemm` (`num_blocks=32`).
+- **`suite-b.json` (96 points):** `chiplet_naive` at fixed `5ns` `interconnect.link_delay` × `initiators.npu.max_outstanding` (`1`, `4`, `8`, `16`, `32`, `64`, `128`, `256`) × AI kernels (`convolution`, `attention`, `gemm`) × memory (`ddr4`, `hbm2`), paired with 48 monolithic `xbar` references to determine optimal NPU OT, saturation ceiling, and latency-hiding knees per workload.
+- **`chiplet-naive-grid-search.json` (Suite C, 520 points):** `chiplet_naive` grid over `link_bandwidth` (`4GiB/s`–`32GiB/s`), `req_queue_size` (`2`–`16`), `resp_queue_size` (`2`–`16`), `memory` (`ddr4`, `hbm2`), and workloads (`synthetic`, `convolution (large)`, `attention`, `gemm (large)`) with monolithic `xbar` references. See [experiments/cases/mixed-ddr4-chiplet-naive.md](../experiments/cases/mixed-ddr4-chiplet-naive.md) for parameter justifications and Pareto-front outputs.
 
 Every execution writes its input manifest, command, provenance, native raw
 files, and `results.json`. Sweep-level `sweep.csv` and `sweep.json` retain all
@@ -126,10 +160,9 @@ regression comparisons.
 
 No request-spacing or memory-latency sweep is included in the initial sweep.
 The existing controls can expose these later, after the width and outstanding
-paths are established. The result contract identifies the architecture as
-`crossbar`; selecting `architecture: "chiplet"` reports
-`unsupported/not implemented`. The existing crossbar construction remains
-behind its interconnect class. Crossbar width is bytes per cycle; the
+paths are established. The result contract identifies the architecture as `crossbar` or `chiplet_naive`;
+selecting `architecture: "chiplet"` (or `flow_control: "credit"`) reports
+`unsupported/not implemented`. Crossbar width is bytes per cycle; the
 NPU outstanding sweep changes only that initiator. All other manifest values
 remain fixed. The gem5 tick frequency is taken from the run log, not assumed.
 

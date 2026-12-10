@@ -36,9 +36,10 @@ is waiting, scheduled compute and idle gaps can run without a watchdog event.
 request progress for one initiator. Each initiator emits its own summary and
 the runner emits aggregate counters.
 
-`NoncoherentXBarInterconnect` and the memory target classes are independent
-from workload and initiator logic. Targets insert timing `CommMonitor`
-instances with stable names `sram` (SimpleMemory) and `ddr` (DDR4).
+`NoncoherentXBarInterconnect`, `NaiveChipletInterconnect` (`die0_xbar -> ChipletLink -> die1_xbar`),
+and the memory target classes are independent from workload and initiator logic.
+Targets insert timing `CommMonitor` instances with stable names `sram` (SimpleMemory),
+`ddr3`/`ddr4`/`ddr5`, and `hbm2`.
 
 ## Build
 
@@ -96,9 +97,16 @@ The JSON manifest keeps the layers independent:
 ```
 
 `workload.type` may be `synthetic` or `ai_kernel`; AI-kernel workloads accept
-`convolution`, `attention`, `gemm`, and `rnn`. Legacy manifests using
-`agents` are normalized to this structure. `direct` wiring is unavailable for
-Configuration A because its three initiators share the selected interconnect.
+`convolution`, `attention`, `gemm`, and `rnn`. Dynamic `convolution` and `gemm`
+profiles also accept `workload.size` (`small`, `medium`, `large`) in manifests,
+automatically computing aligned non-overlapping tensor layouts. Legacy manifests
+using `agents` are normalized to this structure. `direct` wiring is unavailable
+for Configuration A because its three initiators share the selected interconnect.
+Supported `--connection` implementations are `xbar` (monolithic `NoncoherentXBar`)
+and `chiplet_naive` (two-die `die0_xbar -> ChipletLink -> die1_xbar` with
+`flow_control="none"`, configurable `link_delay`, `link_bandwidth`,
+`req_queue_size`, and `resp_queue_size`). `chiplet_star` and `chiplet_mesh`
+remain unimplemented placeholders.
 
 Configuration A always runs DSP, NPU, and MCU. `--num-blocks` sets the shared
 experiment scale; per-role settings can override it in a manifest. Workload,
@@ -196,8 +204,10 @@ inputs, and the watchdog. It runs Convolution and GEMM on all three memory
 targets and checks read and write latency percentile ordering. The HBM2 case
 checks for read bursts on both pseudo-channels. A second pair of runs compares
 measured NPU payload bandwidth for DDR4 and HBM2 under the same workload and
-crossbar settings. Use `--keep-output` to retain the summaries and native gem5
-statistics.
+crossbar settings. It also exercises `chiplet_naive` correctness, `ChipletLink`
+statistics, monotonic `link_delay` scaling, small-queue backpressure/retries,
+and invalid `flow_control`/`req_queue_size` rejection. Use `--keep-output` to
+retain the summaries and native gem5 statistics.
 
 ## Limits
 
