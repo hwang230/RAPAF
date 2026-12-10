@@ -1,0 +1,18 @@
+{
+  "manifest": "chiplet-naive-setting.json",
+  "overrides": {
+    "num_blocks": 32,
+    "initiators.npu": {}
+  },
+  "axes": {
+    "memory": ["ddr4", "hbm2"],
+    "workload": [
+      {"type": "ai_kernel", "kernel": "convolution"},
+      {"type": "ai_kernel", "kernel": "attention"},
+      {"type": "ai_kernel", "kernel": "gemm"}
+    ],
+    "initiators.npu.max_outstanding": [1, 4, 8, 16, 32, 64, 128, 256],
+    "interconnect.link_delay": ["5ns"]
+  },
+  "crossbar_references": true
+}
