@@ -77,6 +77,7 @@ def apply_manifest(args, manifest):
             raise ValueError("workload must be a string or object")
         args.workload_type = workload.get("type", "synthetic")
         args.kernel = workload.get("kernel")
+        args.workload_size = workload.get("size", "default")
         args.initiator_configs = manifest.get("initiators", {})
     elif "agents" in manifest:
         workload, configs = _legacy_agents(manifest["agents"])
@@ -99,6 +100,8 @@ def resolved_manifest(args, profiles):
     result["workload"] = {"type": args.workload_type}
     if args.workload_type == "ai_kernel":
         result["workload"]["kernel"] = args.kernel
+        if getattr(args, "workload_size", "default") != "default":
+            result["workload"]["size"] = args.workload_size
     result["configuration"] = args.configuration
     result["initiators"] = {
         name: {

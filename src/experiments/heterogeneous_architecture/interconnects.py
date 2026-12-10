@@ -49,6 +49,17 @@ class NaiveChipletInterconnect:
                  response_latency=1, link_delay="5ns",
                  link_bandwidth="16GiB/s", req_queue_size=16,
                  resp_queue_size=16, flow_control="none"):
+        if flow_control != "none":
+            raise ValueError(
+                f"unsupported chiplet_naive flow_control: {flow_control!r} "
+                "(only 'none' is implemented)"
+            )
+        req_queue_size = int(req_queue_size)
+        resp_queue_size = int(resp_queue_size)
+        if req_queue_size <= 0:
+            raise ValueError("chiplet_naive req_queue_size must be positive")
+        if resp_queue_size <= 0:
+            raise ValueError("chiplet_naive resp_queue_size must be positive")
         self.width = width
         self.frontend_latency = frontend_latency
         self.forward_latency = forward_latency

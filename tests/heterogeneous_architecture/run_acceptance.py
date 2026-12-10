@@ -84,6 +84,105 @@ def check_hbm2_request_validation(gem5, root):
         assert "HBM2 requests must fit within a single 64-byte stripe" in invalid.stderr
 
 
+def read_stats(path):
+    text = path.read_text(encoding="utf-8", errors="replace")
+    blocks = text.split("---------- Begin Simulation Statistics ----------")
+    section = blocks[-1] if blocks else text
+    stats = {}
+    for line in section.splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[0].startswith("#"):
+            continue
+        try:
+            stats[fields[0]] = float(fields[1])
+        except ValueError:
+            continue
+    return stats
+
+
+def check_chiplet_naive(gem5, root):
+    base_manifest = {
+        "connection": "chiplet_naive",
+        "memory": "simple",
+        "num_blocks": 2,
+        "interconnect": {
+            "width": 16,
+            "frontend_latency": 1,
+            "forward_latency": 1,
+            "response_latency": 1,
+            "link_delay": "2ns",
+            "link_bandwidth": "16GiB/s",
+            "req_queue_size": 16,
+            "resp_queue_size": 16,
+            "flow_control": "none",
+        },
+    }
+
+    fast_cfg = root / "chiplet-naive-fast.json"
+    fast_cfg.write_text(json.dumps(base_manifest), encoding="utf-8")
+    fast = run(gem5, root, "chiplet-naive-fast", "--config", str(fast_cfg))
+    assert fast["dsp"]["connection"] == "chiplet_naive", fast["dsp"]["connection"]
+    with (root / "chiplet-naive-fast" / "memory_metrics.json").open(encoding="utf-8") as handle:
+        interconnect_meta = json.load(handle)["configuration"]["interconnect"]
+    assert interconnect_meta["type"] == "NaiveChipletInterconnect", interconnect_meta
+    fast_stats = read_stats(root / "chiplet-naive-fast" / "stats.txt")
+    assert fast_stats.get("system.chiplet_link.packetsTraversed", 0) > 0, fast_stats
+    assert fast_stats.get("system.chiplet_link.meanTraversalTicks", 0) > 0, fast_stats
+
+    slow_manifest = json.loads(json.dumps(base_manifest))
+    slow_manifest["interconnect"]["link_delay"] = "30ns"
+    slow_cfg = root / "chiplet-naive-slow.json"
+    slow_cfg.write_text(json.dumps(slow_manifest), encoding="utf-8")
+    slow = run(gem5, root, "chiplet-naive-slow", "--config", str(slow_cfg))
+    slow_stats = read_stats(root / "chiplet-naive-slow" / "stats.txt")
+    assert (
+        slow["dsp"]["latency_ticks"]["mean_read"]
+        > fast["dsp"]["latency_ticks"]["mean_read"]
+    ), (fast["dsp"]["latency_ticks"], slow["dsp"]["latency_ticks"])
+    assert (
+        slow["dsp"]["measurement"]["mean_block_ticks"]
+        > fast["dsp"]["measurement"]["mean_block_ticks"]
+    ), (fast["dsp"]["measurement"], slow["dsp"]["measurement"])
+    assert (
+        slow_stats["system.chiplet_link.meanTraversalTicks"]
+        > fast_stats["system.chiplet_link.meanTraversalTicks"]
+    ), (fast_stats["system.chiplet_link.meanTraversalTicks"],
+        slow_stats["system.chiplet_link.meanTraversalTicks"])
+
+    congested_manifest = json.loads(json.dumps(base_manifest))
+    congested_manifest["interconnect"].update(
+        link_delay="15ns",
+        link_bandwidth="2GiB/s",
+        req_queue_size=2,
+        resp_queue_size=2,
+    )
+    congested_manifest["initiators"] = {
+        "npu": {"max_outstanding": 8, "request_spacing": "1ps"},
+    }
+    congested_cfg = root / "chiplet-naive-congested.json"
+    congested_cfg.write_text(json.dumps(congested_manifest), encoding="utf-8")
+    run(gem5, root, "chiplet-naive-congested", "--config", str(congested_cfg))
+    congested_stats = read_stats(root / "chiplet-naive-congested" / "stats.txt")
+    assert congested_stats.get("system.chiplet_link.reqQueueFullStalls", 0) > 0, congested_stats
+    assert congested_stats.get("system.chiplet_link.retryRequestsSent", 0) > 0, congested_stats
+    assert congested_stats.get("system.chiplet_link.peakReqQueueOccupancy", 0) == 2, congested_stats
+
+    for label, field, bad_value in (
+        ("invalid-flow-control", "flow_control", "credit"),
+        ("invalid-req-queue", "req_queue_size", 0),
+    ):
+        bad_manifest = json.loads(json.dumps(base_manifest))
+        bad_manifest["interconnect"][field] = bad_value
+        bad_cfg = root / f"chiplet-naive-{label}.json"
+        bad_cfg.write_text(json.dumps(bad_manifest), encoding="utf-8")
+        invalid = run(
+            gem5, root, f"chiplet-naive-{label}", "--config", str(bad_cfg),
+            expect_success=False,
+        )
+        assert invalid.returncode == 2, invalid.stderr
+        assert field in invalid.stderr, invalid.stderr
+
+
 def compare_memory_bandwidth(gem5, root):
     # Keep background DSP and MCU traffic short and leave headroom in the xbar.
     reads, writes, blocks = 256, 32, 32
@@ -220,6 +319,7 @@ def main():
                 assert npu["backend"] == memory, npu["backend"]
 
         compare_memory_bandwidth(args.gem5, root)
+        check_chiplet_naive(args.gem5, root)
 
 
 if __name__ == "__main__":

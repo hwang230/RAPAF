@@ -120,6 +120,7 @@ def arguments():
     # Standalone command lines use the same synthetic workload default as
     # manifests. Previously this was initialized only while loading a manifest.
     args.workload_type = args.workload
+    args.workload_size = "default"
     return args
 
 
@@ -146,7 +147,9 @@ def profiles_for_args(args):
         )
     for role in ROLES:
         overrides[role].pop("num_blocks", None)
-    return resolve_profiles(args.workload_type, args.kernel, overrides)
+    size = getattr(args, "workload_size", None)
+    preset = None if size in (None, "", "default") else size
+    return resolve_profiles(args.workload_type, args.kernel, overrides, preset=preset)
 
 
 def fits_hbm2_stripe(start, request_size, steps):
