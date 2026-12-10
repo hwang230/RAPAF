@@ -1,0 +1,18 @@
+{
+  "manifest": "mixed-ddr4.json",
+  "overrides": {
+    "num_blocks": 32,
+    "mem_size": "32MiB",
+    "initiators.npu": {"max_outstanding": 8, "tile_size": 16}
+  },
+  "axes": {
+    "memory": ["simple", "ddr4", "hbm2"],
+    "workload": [
+      {"type": "synthetic"},
+      {"type": "ai_kernel", "kernel": "convolution"},
+      {"type": "ai_kernel", "kernel": "gemm"},
+      {"type": "ai_kernel", "kernel": "convolution", "size": "large"},
+      {"type": "ai_kernel", "kernel": "gemm", "size": "large"}
+    ]
+  }
+}

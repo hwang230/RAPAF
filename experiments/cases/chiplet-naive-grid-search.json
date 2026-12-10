@@ -1,0 +1,22 @@
+{
+  "manifest": "chiplet-naive-setting.json",
+  "overrides": {
+    "num_blocks": 32,
+    "initiators.npu": {
+      "max_outstanding": 32
+    }
+  },
+  "axes": {
+    "interconnect.link_bandwidth": ["4GiB/s", "8GiB/s", "16GiB/s", "32GiB/s"],
+    "interconnect.req_queue_size": [2, 4, 8, 16],
+    "interconnect.resp_queue_size": [2, 4, 8, 16],
+    "memory": ["ddr4", "hbm2"],
+    "workload": [
+      {"type": "synthetic"},
+      {"type": "ai_kernel", "kernel": "convolution", "size": "large"},
+      {"type": "ai_kernel", "kernel": "attention"},
+      {"type": "ai_kernel", "kernel": "gemm", "size": "large"}
+    ]
+  },
+  "crossbar_references": true
+}
