@@ -18,3 +18,9 @@
 12/12 grid + 2/2 seed runs passed: `chiplet_naive` DDR4 (`synthetic`, `num_blocks=8`, `link_delay=5ns`, `16GiB/s`, `q=4/4`) sweeping NPU `max_outstanding` (`4, 16, 32, 64`) × DSP `idle_gap` (`250ns, 1us, 4us`) from `/tmp/rapaf-val-harness-grid`, plus 2-seed payload sweep (`npu.payload_seed` in `{78, 99}`) from `/tmp/rapaf-val-harness-seeds`.
 - **Simulator provenance**: `gem5.opt` (`Garnet_standalone`) SHA-256 `477efadc96062b3a4617565fdd9c3f4e70648182a9118e7156ce432117b4fe50`.
 - **Key trends (`idle_gap=250ns`)**: Jain's bandwidth fairness index falls `0.46 -> 0.39` and NPU bandwidth share rises `0.83 -> 0.92` by `OT=32` then plateaus; mean read latency spread ratio widens monotonically `1.07 -> 4.27` by `OT=64` (p95 spread `1.45 -> 7.24`).
+
+## Module 4: Adaptive Outstanding (`adaptive-outstanding/`)
+
+Generated via `src/experiments/excalidraw_graphs.py spec` from real `gem5.opt` (sha256 `477efadc96062b3a4617565fdd9c3f4e70648182a9118e7156ce432117b4fe50`) runs in `/tmp/rapaf-val-adaptive-grid`, `/tmp/rapaf-val-adaptive-signals`, `/tmp/rapaf-val-adaptive-simple`, and `/tmp/rapaf-val-adaptive-ddr4`.
+Includes NPU throughput, chiplet link request-queue stalls, AIMD/Hysteresis controller activity, feedback-signal comparisons (`sweep.csv`, `signals.csv`), and bit-for-bit reference parity (`parity.csv`).
+Caveat: DSP and MCU `p95_read` latencies were identical across all grid policies because both latency-sensitive initiators finished while the NPU was still in its initialization phase; therefore, adaptive tail-latency benefit is NOT shown by this study—only NPU throughput and link-stall effects are demonstrated.

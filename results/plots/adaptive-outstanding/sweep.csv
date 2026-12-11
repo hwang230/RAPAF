@@ -1,0 +1,9 @@
+configuration_id,kernel,workload_size,policy,adapt_mode,min_outstanding,max_outstanding,npu_gbps,npu_elapsed_ns,dsp_p95_read_ns,mcu_p95_read_ns,npu_p95_read_ns,npu_p99_read_ns,req_queue_full_stalls,resp_queue_full_stalls,retry_requests_sent,adaptive_updates,throttle_events,unthrottle_events,min_effective_outstanding,mean_effective_outstanding,final_effective_outstanding
+67e589c2988b7e19,convolution,large,none@64,none,,64,6.381388865298281,682946.0,170.0,182.0,576.0,792.0,7526,2,7526,0,0,0,64,64,64
+bd883bb76e339971,convolution,large,none@16,none,,16,5.631782985805998,773848.0,170.0,182.0,111.0,461.0,1677,2,1677,0,0,0,16,16,16
+386a8f0136c6dc45,convolution,large,"aimd[4,64]",aimd,4,64,5.091259980958055,856005.0,170.0,182.0,136.0,441.0,1893,2,1893,856,98,394,4,12.276869158878505,20
+ac9287c2656221fe,convolution,large,"hysteresis[4,64]",hysteresis,4,64,5.619322196491844,775564.0,170.0,182.0,215.0,480.0,2282,2,2282,775,139,255,8,18.820645161290322,18
+66b8c8c0c6e35eb7,gemm,large,none@64,none,,64,9.335025869833888,954780.0,172.0,161.0,596.0,810.0,28022,3,28022,0,0,0,64,64,64
+5fbc399702dd979d,gemm,large,none@16,none,,16,7.829270199498071,1138407.0,172.0,161.0,111.0,461.0,3955,3,3955,0,0,0,16,16,16
+092d1dd3e2702a2e,gemm,large,"aimd[4,64]",aimd,4,64,6.610229250735529,1348349.0,172.0,161.0,97.0,441.0,2588,3,2588,1348,128,373,4,9.852373887240356,8
+7bc005dbeec7f1c5,gemm,large,"hysteresis[4,64]",hysteresis,4,64,7.059646910566466,1262513.0,172.0,161.0,109.0,441.0,2890,3,2890,1262,130,233,4,11.08716323296355,10
