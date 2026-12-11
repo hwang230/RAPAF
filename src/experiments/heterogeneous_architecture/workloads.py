@@ -12,7 +12,7 @@ from dataclasses import dataclass
 ROLES = ("dsp", "npu", "mcu")
 KERNELS = ("convolution", "attention", "gemm", "rnn")
 WORKLOADS = ("synthetic", "ai_kernel")
-CONFIGURATIONS = ("config_a",)
+CONFIGURATIONS = ("config_a", "custom")
 PRESET_SIZES = ("small", "medium", "large")
 
 

@@ -1,0 +1,105 @@
+{
+  "architecture": "chiplet_custom",
+  "configuration": "custom",
+  "connection": "chiplet_custom",
+  "memory": "ddr4",
+  "mem_size": "32MiB",
+  "sys_clock": "1GHz",
+  "cache_line_size": 64,
+  "timeout": "10ms",
+  "num_blocks": 4,
+  "workload": {
+    "type": "ai_kernel",
+    "kernel": "convolution",
+    "size": "small"
+  },
+  "system": {
+    "name": "suite_c_calibrated_3die_star",
+    "description": "Suite-C-calibrated 3-chiplet star/hub system: dual-NPU compute die and DSP+MCU real-time die converging on a DDR4 memory hub die.",
+    "chiplets": {
+      "compute_npu_die": {
+        "width": 16,
+        "frontend_latency": 1,
+        "forward_latency": 1,
+        "response_latency": 1
+      },
+      "compute_rt_die": {
+        "width": 16,
+        "frontend_latency": 1,
+        "forward_latency": 1,
+        "response_latency": 1
+      },
+      "mem_hub_die": {
+        "width": 16,
+        "frontend_latency": 1,
+        "forward_latency": 1,
+        "response_latency": 1
+      }
+    },
+    "memory_chiplet": "mem_hub_die",
+    "links": [
+      {
+        "name": "link_npu_hub",
+        "src": "compute_npu_die",
+        "dst": "mem_hub_die",
+        "link_delay": "5ns",
+        "link_bandwidth": "16GiB/s",
+        "req_queue_size": 4,
+        "resp_queue_size": 4,
+        "flow_control": "none"
+      },
+      {
+        "name": "link_rt_hub",
+        "src": "compute_rt_die",
+        "dst": "mem_hub_die",
+        "link_delay": "5ns",
+        "link_bandwidth": "16GiB/s",
+        "req_queue_size": 4,
+        "resp_queue_size": 4,
+        "flow_control": "none"
+      }
+    ],
+    "initiators": {
+      "npu_0": {
+        "role": "npu",
+        "chiplet": "compute_npu_die",
+        "traffic_class": "bandwidth",
+        "workload": {
+          "type": "ai_kernel",
+          "kernel": "convolution",
+          "size": "small"
+        },
+        "auto_address": true
+      },
+      "npu_1": {
+        "role": "npu",
+        "chiplet": "compute_npu_die",
+        "traffic_class": "bandwidth",
+        "workload": {
+          "type": "ai_kernel",
+          "kernel": "gemm",
+          "size": "small"
+        },
+        "auto_address": true
+      },
+      "dsp_0": {
+        "role": "dsp",
+        "chiplet": "compute_rt_die",
+        "traffic_class": "latency_sensitive",
+        "workload": {
+          "type": "synthetic"
+        },
+        "auto_address": true
+      },
+      "mcu_0": {
+        "role": "mcu",
+        "chiplet": "compute_rt_die",
+        "traffic_class": "control",
+        "workload": {
+          "type": "synthetic"
+        },
+        "auto_address": true
+      }
+    }
+  }
+}

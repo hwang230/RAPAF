@@ -60,6 +60,11 @@ from memory_targets import (
     SingleChannelDDR5Target,
 )
 from metrics import MemoryMetricBundle, write_metric_outputs
+from system_builder import (
+    instantiate_custom_topology,
+    normalize_system_spec,
+    profiles_from_system_spec,
+)
 from workloads import CONFIGURATIONS, KERNELS, ROLES, WORKLOADS, resolve_profiles
 
 
@@ -84,7 +89,14 @@ def arguments():
                         default="simple")
     parser.add_argument(
         "--connection",
-        choices=("xbar", "chiplet_naive", "chiplet_star", "chiplet_mesh"),
+        choices=(
+            "xbar",
+            "chiplet_naive",
+            "chiplet_custom",
+            "custom",
+            "chiplet_star",
+            "chiplet_mesh",
+        ),
         default="xbar",
     )
     parser.add_argument("--mem-size", default="16MiB")
@@ -117,6 +129,8 @@ def arguments():
     args.initiator_configs = {}
     args.interconnect_options = {}
     args.config_manifest = {}
+    args.system_spec = None
+    args.normalized_system_spec = None
     # Standalone command lines use the same synthetic workload default as
     # manifests. Previously this was initialized only while loading a manifest.
     args.workload_type = args.workload
@@ -163,6 +177,20 @@ def fits_hbm2_stripe(start, request_size, steps):
     return max(offsets) + request_size <= stripe
 
 
+class _CustomInterconnectMetadata:
+    def __init__(self, metadata):
+        self.metadata = metadata
+
+
+def _uses_custom_system(args):
+    manifest = getattr(args, "config_manifest", None) or {}
+    return (
+        args.configuration == "custom"
+        or getattr(args, "system_spec", None) is not None
+        or "system" in manifest
+    )
+
+
 def validate(args):
     if args.configuration not in CONFIGURATIONS:
         raise ValueError("unsupported hardware configuration")
@@ -174,6 +202,36 @@ def validate(args):
         raise ValueError("kernel can only be set for an AI-kernel workload")
     if args.connection == "direct":
         raise ValueError("Configuration A has multiple initiators; select an interconnect")
+
+    if _uses_custom_system(args):
+        builder_manifest = dict(getattr(args, "config_manifest", None) or {})
+        builder_manifest["configuration"] = args.configuration
+        builder_manifest["memory"] = args.memory
+        builder_manifest["mem_size"] = args.mem_size
+        builder_manifest["cache_line_size"] = args.cache_line_size
+        builder_manifest["num_blocks"] = args.num_blocks
+        workload_dict = {"type": args.workload_type}
+        if args.kernel:
+            workload_dict["kernel"] = args.kernel
+        if getattr(args, "workload_size", "default") not in (None, "", "default"):
+            workload_dict["size"] = args.workload_size
+        builder_manifest["workload"] = workload_dict
+        if getattr(args, "system_spec", None) is not None and "system" not in builder_manifest:
+            builder_manifest["system"] = args.system_spec
+        memory_size = toMemorySize(args.mem_size)
+        args.normalized_system_spec = normalize_system_spec(
+            builder_manifest,
+            cache_line_size=args.cache_line_size,
+            mem_size_bytes=memory_size,
+            memory_type=args.memory,
+        )
+        return profiles_from_system_spec(args.normalized_system_spec)
+
+    if args.connection in ("chiplet_custom", "custom"):
+        raise ValueError(
+            f"connection={args.connection!r} requires configuration='custom' "
+            "or a 'system' manifest specification"
+        )
 
     memory_size = toMemorySize(args.mem_size)
     profiles = profiles_for_args(args)
@@ -267,6 +325,29 @@ def build_system(args):
         target = HBM2Target(system, memory_range)
         memory_settings = "HBMCtrl + HBM_2000_4H_1x64, pseudo_channels=2"
     target.attach_monitor()
+    if _uses_custom_system(args):
+        profiles = validate(args)
+        summary_dir = getattr(m5.options, "outdir", os.getcwd())
+        enabled, topology_meta = instantiate_custom_topology(
+            system,
+            args.normalized_system_spec,
+            target,
+            args.cache_line_size,
+            args.timeout,
+            summary_dir,
+            args.summary,
+            args.memory,
+            memory_settings,
+            connection_name=args.connection,
+        )
+        return (
+            system,
+            memory_settings,
+            target,
+            profiles,
+            enabled,
+            _CustomInterconnectMetadata(topology_meta),
+        )
     initiator_classes = {
         "dsp": DspInitiator,
         "npu": NpuInitiator,
