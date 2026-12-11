@@ -92,6 +92,15 @@ class ChipletLink : public ClockedObject {
 
   Port& getPort(const std::string& if_name,
                 PortID idx = InvalidPortID) override;
+
+  unsigned reqQueueOccupancy() const {
+    return static_cast<unsigned>(reqQueue.size());
+  }
+  unsigned reqQueueCapacity() const { return reqQueueLimit; }
+  double reqQueueOccupancyRatio() const {
+    return reqQueueLimit ? static_cast<double>(reqQueue.size()) / reqQueueLimit
+                         : 0.0;
+  }
 };
 
 }  // namespace gem5

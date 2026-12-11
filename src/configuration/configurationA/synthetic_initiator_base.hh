@@ -29,14 +29,16 @@
 #define __DSP_PROTO_SYNTHETIC_INITIATOR_BASE_HH__
 
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "base/statistics.hh"
+#include "configuration/configurationA/traffic_run_coordinator.hh"
+#include "configuration/interconnect/chiplet_link.hh"
 #include "mem/port.hh"
 #include "params/SyntheticInitiatorBase.hh"
-#include "configuration/configurationA/traffic_run_coordinator.hh"
 #include "sim/clocked_object.hh"
 #include "sim/system.hh"
 
@@ -109,6 +111,11 @@ class SyntheticInitiatorBase : public ClockedObject
         statistics::Scalar measuredTicks;
         statistics::Scalar blockTicks;
         statistics::Scalar verificationErrors;
+        statistics::Scalar adaptUpdates;
+        statistics::Scalar throttleEvents;
+        statistics::Scalar unthrottleEvents;
+        statistics::Scalar minEffectiveOutstanding;
+        statistics::Scalar finalEffectiveOutstanding;
     } stats;
 
     void drive();
@@ -117,6 +124,10 @@ class SyntheticInitiatorBase : public ClockedObject
     void acceptPending();
     void updateWatchdog(bool madeProgress);
     void watchdogExpired();
+    void updateAdaptiveLimit();
+    void resetAdaptiveWindow();
+    void recordAndReportPeerRead(Tick latency);
+    void reportPeerInactive();
     bool recvTimingResp(PacketPtr pkt);
     void recvReqRetry();
     void recvRangeChange();
@@ -147,6 +158,7 @@ class SyntheticInitiatorBase : public ClockedObject
     EventFunctionWrapper computeEvent;
     EventFunctionWrapper idleEvent;
     EventFunctionWrapper timeoutEvent;
+    EventFunctionWrapper adaptEvent;
 
     const unsigned requestSize;
     const unsigned readsPerBlock;
@@ -181,6 +193,21 @@ class SyntheticInitiatorBase : public ClockedObject
     const unsigned heads;
     const unsigned tileSize;
     TrafficRunCoordinator *const coordinator;
+    const Tick startOffset;
+    const std::string trafficClass;
+    const bool latencySensitive;
+    const std::string adaptMode;
+    const std::string adaptSignal;
+    const unsigned minOutstanding;
+    const Tick adaptInterval;
+    const double adaptHighThreshold;
+    const double adaptLowThreshold;
+    const unsigned adaptStepUp;
+    const unsigned adaptStepDown;
+    const double adaptDecreaseFactor;
+    ChipletLink *const monitoredLink;
+    unsigned effectiveMaxOutstanding;
+    unsigned minEffectiveOutstanding;
 
     Phase phase = Phase::Initialize;
     PacketPtr pendingPacket = nullptr;
@@ -222,6 +249,18 @@ class SyntheticInitiatorBase : public ClockedObject
     bool rangesChanged = false;
     bool measurementStarted = false;
     bool finished = false;
+    uint64_t adaptUpdates = 0;
+    uint64_t throttleEvents = 0;
+    uint64_t unthrottleEvents = 0;
+    uint64_t sumEffectiveOutstanding = 0;
+    uint64_t windowAttempts = 0;
+    uint64_t windowRejected = 0;
+    uint64_t windowReadsCompleted = 0;
+    uint64_t windowReadLatencySum = 0;
+    Tick baselineReadLatency = 0;
+    Tick peerRecentMeanReadLatency = 0;
+    std::deque<Tick> recentPeerReadLatencies;
+    uint64_t recentPeerReadLatencySum = 0;
 
   public:
     SyntheticInitiatorBase(const SyntheticInitiatorBaseParams &p);

@@ -7,6 +7,8 @@ traffic profiles.
 """
 
 from dataclasses import dataclass
+import math
+import re
 
 
 ROLES = ("dsp", "npu", "mcu")
@@ -14,6 +16,38 @@ KERNELS = ("convolution", "attention", "gemm", "rnn")
 WORKLOADS = ("synthetic", "ai_kernel")
 CONFIGURATIONS = ("config_a", "custom")
 PRESET_SIZES = ("small", "medium", "large")
+ADAPT_MODES = ("none", "aimd", "hysteresis")
+ADAPT_SIGNALS = (
+    "retry_rate",
+    "latency_ratio",
+    "peer_latency",
+    "link_occupancy",
+    "combined",
+)
+_LATENCY_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(?:ps|ns|us|ms|s)$")
+_ADAPTIVE_SUBKEY_ALIASES = {
+    "mode": "adapt_mode",
+    "adapt_mode": "adapt_mode",
+    "signal": "adapt_signal",
+    "adapt_signal": "adapt_signal",
+    "min_outstanding": "min_outstanding",
+    "max_outstanding": "max_outstanding",
+    "interval": "adapt_interval",
+    "adapt_interval": "adapt_interval",
+    "high_threshold": "adapt_high_threshold",
+    "adapt_high_threshold": "adapt_high_threshold",
+    "low_threshold": "adapt_low_threshold",
+    "adapt_low_threshold": "adapt_low_threshold",
+    "step_up": "adapt_step_up",
+    "adapt_step_up": "adapt_step_up",
+    "step_down": "adapt_step_down",
+    "adapt_step_down": "adapt_step_down",
+    "decrease_factor": "adapt_decrease_factor",
+    "adapt_decrease_factor": "adapt_decrease_factor",
+    "start_offset": "start_offset",
+    "traffic_class": "traffic_class",
+    "latency_sensitive": "latency_sensitive",
+}
 
 
 @dataclass(frozen=True)
@@ -51,6 +85,18 @@ class WorkloadProfile:
     verification: str = "final"
     read_burst_count: int = 0
     write_burst_count: int = 0
+    start_offset: str = "0ns"
+    traffic_class: str = "best_effort"
+    latency_sensitive: bool = False
+    adapt_mode: str = "none"
+    adapt_signal: str = "combined"
+    min_outstanding: int = 1
+    adapt_interval: str = "1us"
+    adapt_high_threshold: float = 0.25
+    adapt_low_threshold: float = 0.05
+    adapt_step_up: int = 1
+    adapt_step_down: int = 2
+    adapt_decrease_factor: float = 0.5
 
     @property
     def reads_per_block(self):
@@ -65,10 +111,131 @@ class WorkloadProfile:
         return self.write_burst_count or self.burst_count
 
 
+def normalize_adaptive_overrides(overrides):
+    """Flatten optional nested `adaptive` dict into canonical initiator keys."""
+    if not overrides:
+        return {}
+    normalized = dict(overrides)
+    if "adaptive" not in normalized:
+        return normalized
+    adaptive = normalized.pop("adaptive")
+    if adaptive is None:
+        return normalized
+    if not isinstance(adaptive, dict):
+        raise ValueError("adaptive configuration must be a JSON object")
+
+    seen_in_adaptive = {}
+    for raw_key, value in adaptive.items():
+        canonical = _ADAPTIVE_SUBKEY_ALIASES.get(raw_key)
+        if canonical is None:
+            raise ValueError(f"unknown adaptive parameter: {raw_key!r}")
+        if canonical in seen_in_adaptive:
+            prev_key, prev_val = seen_in_adaptive[canonical]
+            if prev_val != value:
+                raise ValueError(
+                    f"conflicting adaptive overrides for {canonical}: "
+                    f"{prev_key}={prev_val!r} vs {raw_key}={value!r}"
+                )
+        seen_in_adaptive[canonical] = (raw_key, value)
+        if canonical in normalized and normalized[canonical] != value:
+            raise ValueError(
+                f"conflicting initiator and adaptive overrides for {canonical}: "
+                f"{normalized[canonical]!r} vs {value!r}"
+            )
+        normalized[canonical] = value
+    return normalized
+
+
+def _parse_latency_magnitude(name, value, *, require_positive=False):
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a latency string like '1us', got {value!r}")
+    match = _LATENCY_RE.match(value.strip())
+    if not match:
+        raise ValueError(f"{name} must be a valid latency string, got {value!r}")
+    magnitude = float(match.group(1))
+    if require_positive and magnitude <= 0.0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return magnitude
+
+
+def _require_finite_float(name, value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return float(value)
+
+
+def _validate_adaptive_values(role, values):
+    _parse_latency_magnitude(f"{role}.start_offset", values["start_offset"])
+    traffic_class = values["traffic_class"]
+    if not isinstance(traffic_class, str) or not traffic_class.strip():
+        raise ValueError(f"{role}.traffic_class must be a non-empty string")
+    if not isinstance(values["latency_sensitive"], bool):
+        raise ValueError(f"{role}.latency_sensitive must be a boolean")
+
+    adapt_mode = values["adapt_mode"]
+    if not isinstance(adapt_mode, str) or adapt_mode not in ADAPT_MODES:
+        raise ValueError(
+            f"{role}.adapt_mode must be one of {ADAPT_MODES}, got {adapt_mode!r}"
+        )
+    adapt_signal = values["adapt_signal"]
+    if not isinstance(adapt_signal, str) or adapt_signal not in ADAPT_SIGNALS:
+        raise ValueError(
+            f"{role}.adapt_signal must be one of {ADAPT_SIGNALS}, got {adapt_signal!r}"
+        )
+
+    max_ot = _require_positive_int(f"{role}.max_outstanding", values["max_outstanding"])
+    min_ot = _require_positive_int(f"{role}.min_outstanding", values["min_outstanding"])
+    if min_ot < 1 or min_ot > max_ot:
+        raise ValueError(
+            f"{role}.min_outstanding ({min_ot}) must be in [1, max_outstanding ({max_ot})]"
+        )
+
+    _parse_latency_magnitude(
+        f"{role}.adapt_interval",
+        values["adapt_interval"],
+        require_positive=(adapt_mode != "none"),
+    )
+    high = _require_finite_float(
+        f"{role}.adapt_high_threshold", values["adapt_high_threshold"]
+    )
+    low = _require_finite_float(
+        f"{role}.adapt_low_threshold", values["adapt_low_threshold"]
+    )
+    factor = _require_finite_float(
+        f"{role}.adapt_decrease_factor", values["adapt_decrease_factor"]
+    )
+    _require_positive_int(f"{role}.adapt_step_up", values["adapt_step_up"])
+    _require_positive_int(f"{role}.adapt_step_down", values["adapt_step_down"])
+
+    if low < 0.0 or high < low:
+        raise ValueError(
+            f"{role} adaptive thresholds must satisfy 0 <= low_threshold ({low}) "
+            f"<= high_threshold ({high})"
+        )
+    if not (0.0 < factor < 1.0):
+        raise ValueError(
+            f"{role}.adapt_decrease_factor must be strictly between 0 and 1, got {factor!r}"
+        )
+
+    values["adapt_high_threshold"] = high
+    values["adapt_low_threshold"] = low
+    values["adapt_decrease_factor"] = factor
+
+
 def _profile(role, defaults, overrides):
     values = dict(defaults)
-    values.update(overrides)
-    return WorkloadProfile(initiator=role, **values)
+    values.update(normalize_adaptive_overrides(overrides))
+    profile = WorkloadProfile(initiator=role, **values)
+    checked = dict(profile.__dict__)
+    _validate_adaptive_values(role, checked)
+    if (
+        checked["adapt_high_threshold"] != profile.adapt_high_threshold
+        or checked["adapt_low_threshold"] != profile.adapt_low_threshold
+        or checked["adapt_decrease_factor"] != profile.adapt_decrease_factor
+    ):
+        checked.pop("initiator", None)
+        return WorkloadProfile(initiator=role, **checked)
+    return profile
 
 
 ROLE_DEFAULTS = {
@@ -617,6 +784,9 @@ def build_convolution_profile(
     **overrides,
 ):
     """Build a dynamically parameterized FP16 2D convolution WorkloadProfile."""
+    overrides = normalize_adaptive_overrides(overrides)
+    if max_outstanding is None and "max_outstanding" in overrides:
+        max_outstanding = overrides.pop("max_outstanding")
     base = dict(CONVOLUTION_PRESETS["small"])
     base.update(_resolve_preset("convolution", CONVOLUTION_PRESETS, preset))
 
@@ -671,6 +841,9 @@ def build_gemm_profile(
     **overrides,
 ):
     """Build a dynamically parameterized FP16 GEMM WorkloadProfile."""
+    overrides = normalize_adaptive_overrides(overrides)
+    if max_outstanding is None and "max_outstanding" in overrides:
+        max_outstanding = overrides.pop("max_outstanding")
     base = dict(GEMM_PRESETS["small"])
     base.update(_resolve_preset("gemm", GEMM_PRESETS, preset))
 
@@ -805,7 +978,7 @@ _SHARED_BUILDER_KEYS = (
 
 
 def _build_dynamic_kernel_profile(kernel, overrides):
-    remaining = dict(overrides)
+    remaining = normalize_adaptive_overrides(overrides)
     preset = _pop_aliased(remaining, "preset", ("size",))
 
     builder_kwargs = {}

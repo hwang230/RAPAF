@@ -106,7 +106,17 @@ SyntheticInitiatorBase::SyntheticInitiatorBaseStats::SyntheticInitiatorBaseStats
                "99th-percentile workload write response latency"),
       ADD_STAT(measuredTicks, statistics::units::Tick::get(), "Measured workload interval"),
       ADD_STAT(blockTicks, statistics::units::Tick::get(), "Sum of block intervals"),
-      ADD_STAT(verificationErrors, statistics::units::Count::get(), "Readback mismatches")
+      ADD_STAT(verificationErrors, statistics::units::Count::get(), "Readback mismatches"),
+      ADD_STAT(adaptUpdates, statistics::units::Count::get(),
+               "Adaptive outstanding controller updates"),
+      ADD_STAT(throttleEvents, statistics::units::Count::get(),
+               "Adaptive outstanding decreases due to congestion"),
+      ADD_STAT(unthrottleEvents, statistics::units::Count::get(),
+               "Adaptive outstanding increases during clear windows"),
+      ADD_STAT(minEffectiveOutstanding, statistics::units::Count::get(),
+               "Minimum adaptive outstanding limit reached"),
+      ADD_STAT(finalEffectiveOutstanding, statistics::units::Count::get(),
+               "Final adaptive outstanding limit at summary time")
 {
 }
 
@@ -119,6 +129,7 @@ SyntheticInitiatorBase::SyntheticInitiatorBase(const SyntheticInitiatorBaseParam
                 name() + ".idle"),
       timeoutEvent([this] { watchdogExpired(); }, name() + ".timeout",
                    false, Event::Progress_Event_Pri),
+      adaptEvent([this] { updateAdaptiveLimit(); }, name() + ".adapt"),
       requestSize(p.request_size), readsPerBlock(p.reads_per_block),
       writesPerBlock(p.writes_per_block),
       inputReadsPerBlock(p.input_reads_per_block),
@@ -136,7 +147,17 @@ SyntheticInitiatorBase::SyntheticInitiatorBase(const SyntheticInitiatorBaseParam
       trafficStyle(p.traffic_style), dimension0(p.dimension0),
       dimension1(p.dimension1), dimension2(p.dimension2),
       kernelSize(p.kernel_size), heads(p.heads), tileSize(p.tile_size),
-      coordinator(p.coordinator)
+      coordinator(p.coordinator), startOffset(p.start_offset),
+      trafficClass(p.traffic_class), latencySensitive(p.latency_sensitive),
+      adaptMode(p.adapt_mode), adaptSignal(p.adapt_signal),
+      minOutstanding(p.min_outstanding), adaptInterval(p.adapt_interval),
+      adaptHighThreshold(p.adapt_high_threshold),
+      adaptLowThreshold(p.adapt_low_threshold),
+      adaptStepUp(p.adapt_step_up), adaptStepDown(p.adapt_step_down),
+      adaptDecreaseFactor(p.adapt_decrease_factor),
+      monitoredLink(p.monitored_link),
+      effectiveMaxOutstanding(p.max_outstanding),
+      minEffectiveOutstanding(p.max_outstanding)
 {
     validateParameters();
 }
@@ -162,6 +183,8 @@ SyntheticInitiatorBase::init()
 void
 SyntheticInitiatorBase::startup()
 {
+    stats.minEffectiveOutstanding = minEffectiveOutstanding;
+    stats.finalEffectiveOutstanding = effectiveMaxOutstanding;
     scheduleDrive(curTick());
 }
 
@@ -198,7 +221,7 @@ SyntheticInitiatorBase::scheduleDrive(Tick when)
 void
 SyntheticInitiatorBase::drive()
 {
-    if (finished || outstanding.size() >= maxOutstanding)
+    if (finished || outstanding.size() >= effectiveMaxOutstanding)
         return;
 
     if (pendingPacket != nullptr && requestBlocked)
@@ -212,13 +235,20 @@ SyntheticInitiatorBase::drive()
         return;
     }
 
+    const bool countWindow = (phase != Phase::Initialize &&
+                              phase != Phase::Verify &&
+                              phase != Phase::Done);
     ++attempts;
     ++stats.attempts;
+    if (countWindow)
+        ++windowAttempts;
     if (!port.sendTimingReq(pendingPacket)) {
         requestBlocked = true;
         updateWatchdog(false);
         ++rejected;
         ++stats.rejected;
+        if (countWindow)
+            ++windowRejected;
         DPRINTF(SyntheticInitiatorBase, "%s rejected %s block=%llu index=%llu\n",
                 name(), phaseName(), pendingTransaction.block,
                 pendingTransaction.index);
@@ -226,7 +256,7 @@ SyntheticInitiatorBase::drive()
     }
 
     acceptPending();
-    if (outstanding.size() < maxOutstanding)
+    if (outstanding.size() < effectiveMaxOutstanding)
         scheduleDrive(nextSendTick);
 }
 
@@ -394,6 +424,146 @@ SyntheticInitiatorBase::watchdogExpired()
 }
 
 void
+SyntheticInitiatorBase::resetAdaptiveWindow()
+{
+    windowAttempts = 0;
+    windowRejected = 0;
+    windowReadsCompleted = 0;
+    windowReadLatencySum = 0;
+}
+
+void
+SyntheticInitiatorBase::recordAndReportPeerRead(Tick latency)
+{
+    if (!latencySensitive || coordinator == nullptr)
+        return;
+    const size_t windowLimit = std::min<size_t>(
+        std::max<size_t>(1, readsPerBlock), 16);
+    recentPeerReadLatencies.push_back(latency);
+    recentPeerReadLatencySum += latency;
+    if (recentPeerReadLatencies.size() > windowLimit) {
+        recentPeerReadLatencySum -= recentPeerReadLatencies.front();
+        recentPeerReadLatencies.pop_front();
+    }
+    peerRecentMeanReadLatency = static_cast<Tick>(
+        recentPeerReadLatencySum / recentPeerReadLatencies.size());
+    const bool burstActive = (phase == Phase::ReadBurst ||
+                              phase == Phase::WaitReads ||
+                              phase == Phase::WriteBurst ||
+                              phase == Phase::WaitWrites);
+    coordinator->updatePeerTelemetry(
+        requestorId, latencySensitive, burstActive,
+        baselineReadLatency, peerRecentMeanReadLatency, curTick());
+}
+
+void
+SyntheticInitiatorBase::reportPeerInactive()
+{
+    if (!latencySensitive || coordinator == nullptr)
+        return;
+    coordinator->updatePeerTelemetry(
+        requestorId, latencySensitive, false,
+        baselineReadLatency, peerRecentMeanReadLatency, curTick());
+}
+
+void
+SyntheticInitiatorBase::updateAdaptiveLimit()
+{
+    if (finished || adaptMode == "none" ||
+        phase == Phase::Verify || phase == Phase::Done) {
+        return;
+    }
+
+    const double retryScore = windowAttempts > 0 ?
+        static_cast<double>(windowRejected) /
+            static_cast<double>(windowAttempts) :
+        0.0;
+    const double latencyScore =
+        (baselineReadLatency > 0 && windowReadsCompleted > 0) ?
+        std::max(0.0,
+                 static_cast<double>(windowReadLatencySum /
+                                     windowReadsCompleted) /
+                     static_cast<double>(baselineReadLatency) -
+                 1.0) :
+        0.0;
+    const double peerScore = coordinator ?
+        coordinator->maxSensitivePeerInflation(
+            requestorId, curTick(), 4 * adaptInterval) :
+        0.0;
+    const double linkScore = monitoredLink ?
+        monitoredLink->reqQueueOccupancyRatio() :
+        0.0;
+
+    double score = 0.0;
+    if (adaptSignal == "retry_rate") {
+        score = retryScore;
+    } else if (adaptSignal == "latency_ratio") {
+        score = latencyScore;
+    } else if (adaptSignal == "peer_latency") {
+        score = peerScore;
+    } else if (adaptSignal == "link_occupancy") {
+        score = linkScore;
+    } else {
+        score = std::max({retryScore, latencyScore, peerScore, linkScore});
+    }
+
+    const unsigned prevLimit = effectiveMaxOutstanding;
+    unsigned next = effectiveMaxOutstanding;
+    if (score >= adaptHighThreshold &&
+        effectiveMaxOutstanding > minOutstanding) {
+        if (adaptMode == "aimd") {
+            const unsigned scaled = std::max(
+                1u,
+                static_cast<unsigned>(
+                    effectiveMaxOutstanding * adaptDecreaseFactor));
+            next = std::max(minOutstanding, scaled);
+        } else if (adaptMode == "hysteresis") {
+            next = (effectiveMaxOutstanding - minOutstanding > adaptStepDown) ?
+                (effectiveMaxOutstanding - adaptStepDown) :
+                minOutstanding;
+        }
+        if (next < effectiveMaxOutstanding) {
+            ++throttleEvents;
+            ++stats.throttleEvents;
+        }
+    } else if (score <= adaptLowThreshold &&
+               effectiveMaxOutstanding < maxOutstanding) {
+        next = std::min(maxOutstanding,
+                        effectiveMaxOutstanding + adaptStepUp);
+        if (next > effectiveMaxOutstanding) {
+            ++unthrottleEvents;
+            ++stats.unthrottleEvents;
+        }
+    }
+    effectiveMaxOutstanding = next;
+
+    ++adaptUpdates;
+    ++stats.adaptUpdates;
+    sumEffectiveOutstanding += effectiveMaxOutstanding;
+    minEffectiveOutstanding = std::min(minEffectiveOutstanding,
+                                       effectiveMaxOutstanding);
+    stats.minEffectiveOutstanding = minEffectiveOutstanding;
+    stats.finalEffectiveOutstanding = effectiveMaxOutstanding;
+
+    DPRINTF(SyntheticInitiatorBase,
+            "%s adapt mode=%s signal=%s score=%.4f limit=%u->%u "
+            "(retry=%.4f lat=%.4f peer=%.4f link=%.4f)\n",
+            name(), adaptMode, adaptSignal, score, prevLimit,
+            effectiveMaxOutstanding, retryScore, latencyScore,
+            peerScore, linkScore);
+
+    if (effectiveMaxOutstanding > prevLimit && !finished &&
+        (phase == Phase::ReadBurst || phase == Phase::WriteBurst)) {
+        scheduleDrive(curTick());
+    }
+
+    resetAdaptiveWindow();
+    if (!finished && phase != Phase::Verify && phase != Phase::Done) {
+        schedule(adaptEvent, curTick() + adaptInterval);
+    }
+}
+
+void
 SyntheticInitiatorBase::recvRangeChange()
 {
     rangesChanged = true;
@@ -411,7 +581,11 @@ SyntheticInitiatorBase::responseComplete(const Transaction &transaction, PacketP
             phase = Phase::ReadBurst;
             currentBlock = 0;
             readIssued = readCompletedCount = 0;
-            scheduleDrive(curTick());
+            if (adaptMode != "none") {
+                resetAdaptiveWindow();
+                schedule(adaptEvent, curTick() + startOffset + adaptInterval);
+            }
+            scheduleDrive(curTick() + startOffset);
         } else {
             scheduleDrive(curTick());
         }
@@ -435,6 +609,12 @@ SyntheticInitiatorBase::responseComplete(const Transaction &transaction, PacketP
         stats.workReadLatency += latency;
         maxWorkReadLatency = std::max(maxWorkReadLatency, latency);
         stats.maxWorkReadLatency = maxWorkReadLatency;
+        ++windowReadsCompleted;
+        windowReadLatencySum += latency;
+        if (baselineReadLatency == 0 || latency < baselineReadLatency)
+            baselineReadLatency = latency;
+        if (latencySensitive && coordinator != nullptr)
+            recordAndReportPeerRead(latency);
         if (readCompletedCount == readIssueLimit() &&
             readIssued == readIssueLimit())
             beginCompute();
@@ -520,6 +700,7 @@ SyntheticInitiatorBase::finishBlock()
     }
     readIssued = readCompletedCount = 0;
     phase = Phase::Idle;
+    reportPeerInactive();
     schedule(idleEvent, curTick() + idleGap);
 }
 
@@ -527,6 +708,9 @@ void
 SyntheticInitiatorBase::beginVerify()
 {
     phase = Phase::Verify;
+    if (adaptEvent.scheduled())
+        deschedule(adaptEvent);
+    reportPeerInactive();
     verifyIssued = verifyCompletedCount = 0;
     if (measurementStarted) {
         stats.measuredTicks = measuredEnd - measuredStart;
@@ -543,6 +727,9 @@ SyntheticInitiatorBase::finish(const std::string &reason, int exit_code)
     phase = Phase::Done;
     if (timeoutEvent.scheduled())
         deschedule(timeoutEvent);
+    if (adaptEvent.scheduled())
+        deschedule(adaptEvent);
+    reportPeerInactive();
     writeSummary(reason);
     if (coordinator)
         coordinator->agentFinished(reason, exit_code);
@@ -651,6 +838,27 @@ SyntheticInitiatorBase::validateParameters() const
              trafficStyle != "rnn",
              "unknown traffic_style");
     panic_if(isAiKernel() && streams == 0, "AI kernel must have input streams");
+    panic_if(adaptMode != "none" && adaptMode != "aimd" &&
+             adaptMode != "hysteresis",
+             "adapt_mode must be none, aimd, or hysteresis");
+    panic_if(adaptSignal != "retry_rate" && adaptSignal != "latency_ratio" &&
+             adaptSignal != "peer_latency" && adaptSignal != "link_occupancy" &&
+             adaptSignal != "combined",
+             "adapt_signal must be retry_rate, latency_ratio, peer_latency, "
+             "link_occupancy, or combined");
+    panic_if(minOutstanding < 1 || minOutstanding > maxOutstanding,
+             "min_outstanding must be between 1 and max_outstanding");
+    if (adaptMode != "none") {
+        panic_if(adaptInterval == 0,
+                 "adapt_interval must be positive when adapt_mode != none");
+        panic_if(adaptLowThreshold < 0.0 ||
+                 adaptHighThreshold < adaptLowThreshold,
+                 "adapt thresholds must satisfy 0 <= low_threshold <= high_threshold");
+        panic_if(adaptStepUp < 1 || adaptStepDown < 1,
+                 "adapt_step_up and adapt_step_down must be positive");
+        panic_if(!(adaptDecreaseFactor > 0.0 && adaptDecreaseFactor < 1.0),
+                 "adapt_decrease_factor must be strictly between 0 and 1");
+    }
 
     const Addr output_end = isAiKernel() ?
         outputBase + (numBlocks - 1) * regionSize +
@@ -762,6 +970,8 @@ SyntheticInitiatorBase::writeSummary(const std::string &reason)
     stats.p50WorkWriteLatency = writes.p50;
     stats.p95WorkWriteLatency = writes.p95;
     stats.p99WorkWriteLatency = writes.p99;
+    stats.minEffectiveOutstanding = minEffectiveOutstanding;
+    stats.finalEffectiveOutstanding = effectiveMaxOutstanding;
 
     std::ofstream out(summaryPath);
     if (!out.is_open()) {
@@ -866,7 +1076,30 @@ SyntheticInitiatorBase::writeSummary(const std::string &reason)
             out << ", ";
         out << blockTimes[index];
     }
+    const double mean_effective_outstanding = adaptUpdates > 0 ?
+        static_cast<double>(sumEffectiveOutstanding) /
+            static_cast<double>(adaptUpdates) :
+        static_cast<double>(effectiveMaxOutstanding);
     out << "]\n  },\n"
+        << "  \"adaptive\": {\n"
+        << "    \"mode\": \"" << adaptMode << "\",\n"
+        << "    \"signal\": \"" << adaptSignal << "\",\n"
+        << "    \"min_outstanding\": " << minOutstanding << ",\n"
+        << "    \"max_outstanding\": " << maxOutstanding << ",\n"
+        << "    \"final_effective_outstanding\": "
+        << effectiveMaxOutstanding << ",\n"
+        << "    \"min_effective_outstanding\": "
+        << minEffectiveOutstanding << ",\n"
+        << "    \"mean_effective_outstanding\": "
+        << mean_effective_outstanding << ",\n"
+        << "    \"updates\": " << adaptUpdates << ",\n"
+        << "    \"throttle_events\": " << throttleEvents << ",\n"
+        << "    \"unthrottle_events\": " << unthrottleEvents << ",\n"
+        << "    \"start_offset_ticks\": " << startOffset << ",\n"
+        << "    \"traffic_class\": \"" << trafficClass << "\",\n"
+        << "    \"latency_sensitive\": "
+        << (latencySensitive ? "true" : "false") << "\n"
+        << "  },\n"
         << "  \"verification_errors\": " << verificationErrors << "\n"
         << "}\n";
 }
