@@ -1,0 +1,4 @@
+run,architecture,memory,simulation_passed,aggregate_accepted,aggregate_completed,aggregate_throughput_GBps,packets_traversed,req_queue_full_stalls,resp_queue_full_stalls,retry_requests_sent,peak_req_queue_occupancy,mean_link_traversal_ns,wall_seconds
+star,chiplet_custom,ddr4,True,24192,24192,7.971406,48384,1719,1428,1719,4,12.865,1.073527
+chain,chiplet_custom,hbm2,True,800,800,1.148613,2048,18,0,18,4,16.881,0.667996
+preset,crossbar,simple,True,200,200,2.440467,,,,,,,0.600278

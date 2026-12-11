@@ -1,6 +1,6 @@
 # Extension Results Analysis: New Runs vs Previous Experiments
 
-This document compares the first `gem5.opt` runs of the QoS contracts module against the earlier Suite A, B and C results (`docs/suite-a-analysis.md`, `docs/suite-b-analysis.md`, `docs/suite-c-analysis.md`). All numbers come from real simulations. Nothing here is a model estimate unless stated.
+This document compares the first `gem5.opt` runs of the four modular extensions against the earlier Suite A, B and C results (`docs/suite-a-analysis.md`, `docs/suite-b-analysis.md`, `docs/suite-c-analysis.md`). All numbers come from real simulations. Nothing here is a model estimate unless stated.
 
 ## Provenance
 
@@ -38,6 +38,54 @@ Setup: DDR4, `chiplet_naive`, 16 GiB/s, `link_delay=5ns`, `req_queue_size=resp_q
 - At `OT=32`, DSP p95 is 214 ns against 195 ns in Suite B (+9.7%). MCU p95 is 270 ns against 307 ns (-12.1%).
 - The fail-fast flag `--stop-on-hard-qos` was checked with a deliberately strict 10 ns contract on `SimpleMemory` (observed 33 ns). The grid stopped after the first point.
 - Caveat: Suite B used the default 16/16 queues and this study uses 4/4. Suite C shows `q=4` and `q=16` give nearly the same bandwidth at 16 GiB/s, so bandwidth is comparable. Latency is only approximately comparable.
+
+## 3. Adaptive outstanding limits vs fixed limits
+
+Setup: DDR4, `chiplet_naive`, 16 GiB/s, `q=4/4`, large Convolution and large GEMM. Adaptive policies use `min_outstanding=4`, `max_outstanding=64`.
+
+| Policy | Conv GB/s | Conv req stalls | GEMM GB/s | GEMM req stalls |
+|---|---:|---:|---:|---:|
+| fixed 64 | 6.38 | 7,526 | 9.34 | 28,022 |
+| fixed 16 | 5.63 | 1,677 | 7.83 | 3,955 |
+| `aimd` | 5.09 | 1,893 | 6.61 | 2,588 |
+| `hysteresis` | 5.62 | 2,282 | 7.06 | 2,890 |
+
+Comparison with Suite B (GEMM, DDR4 chiplet): fixed 16 gives 7.83 GB/s against 7.68 (+2.0%), and fixed 64 gives 9.34 against 8.73 (+6.9%).
+
+- Against fixed 64, adaptive cuts request stalls by 74.8% (`aimd`, Conv), 69.7% (`hysteresis`, Conv), 90.8% (`aimd`, GEMM) and 89.7% (`hysteresis`, GEMM). It costs 11.9% to 29.2% of NPU bandwidth.
+- Against fixed 16, which is the fair comparison, adaptive does not win:
+  - Conv `aimd`: -9.6% bandwidth and +12.9% stalls.
+  - GEMM `aimd`: -15.6% bandwidth for -34.6% stalls.
+  - GEMM `hysteresis`: -9.8% bandwidth for -26.9% stalls.
+- Conclusion: a well-chosen static limit captures most of the benefit. Adaptive control only beats an over-provisioned limit.
+- Limitation: DSP and MCU p95 were identical across all four policies (DSP 170/172 ns, MCU 182/161 ns). Those initiators finished while the NPU was still in its initialization phase, so this study does not test the tail-latency claim. A follow-up needs DSP/MCU `start_offset` so their bursts land inside the NPU work phase.
+- Other checks passed: `start_offset=500ns` shifted the MCU window as expected, and all four feedback signals (`retry_rate`, `latency_ratio`, `link_occupancy`, `peer_latency`) ran without errors. `peer_latency` produced zero throttle events in that run for the same overlap reason.
+
+## 4. Fairness and interference metrics vs Suite B
+
+Setup: 12 points, `OT` in {4, 16, 32, 64} and DSP `idle_gap` in {250 ns, 1 us, 4 us}, DDR4 `chiplet_naive`, `q=4/4`.
+
+At `idle_gap=250ns`:
+
+| NPU `OT` | NPU bandwidth share | Jain's bandwidth index | Read latency spread (max/min mean) |
+|---:|---:|---:|---:|
+| 4 | 0.832 | 0.464 | 1.07 |
+| 16 | 0.901 | 0.406 | 2.31 |
+| 32 | 0.9185 | 0.3922 | 3.12 |
+| 64 | 0.9188 | 0.3920 | 4.27 |
+
+- Bandwidth share plateaus at `OT=32`, matching Suite B's finding that `OT` 64 to 256 adds under 0.1 GB/s.
+- Latency spread keeps widening past the knee. MCU p99/p50 rises from 1.80 at `OT=32` to 4.52 at `OT=64`, consistent with Suite B's rising MCU p95.
+- Jain's index has a floor of 1/3 for three initiators, so 0.35 to 0.46 is near the floor. It reflects demand asymmetry between the NPU and DSP/MCU, not scheduler unfairness. A demand-normalized variant would be a better fairness signal.
+- The 2-seed sweep (`payload_seed` 78 and 99) passed verification in both runs and produced distinct seeds.
+
+## 5. System builder vs analytic model
+
+- 2-hop HBM2 chain (`die_far` to `die_mid` to `mem_die`, 10 ns per link, 16 GiB/s): `dsp_far` mean read latency is 56.3 ns above `mcu_near`.
+- Expected from the link model: 4 traversals x 10 ns plus 4 x 3.725 ns wire time (64 B at 16 GiB/s) = 54.9 ns. The measured value is 1.4 ns above that. p50 differs by 73.0 ns and is noisier.
+- DSP and MCU also differ in request size and contention, so this comparison is not fully controlled.
+- 3-chiplet star on DDR4 with four initiators: 24,192 of 24,192 requests completed and verified, 1,719 request stalls and 1,428 response stalls aggregated over both links, 7.97 GB/s aggregate.
+- `config_a` preset run reproduced `configuration_id` `069b0e1cbde2a592`.
 
 ## 6. Open items
 
