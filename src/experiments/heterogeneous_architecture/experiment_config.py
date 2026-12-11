@@ -87,7 +87,18 @@ def apply_manifest(args, manifest):
     else:
         args.initiator_configs = manifest.get("initiators", {})
 
-    args.configuration = manifest.get("configuration", args.configuration)
+    if "system" in manifest:
+        if not isinstance(manifest["system"], dict):
+            raise ValueError("system must be a JSON object")
+        args.system_spec = manifest["system"]
+        args.configuration = manifest.get("configuration", "custom")
+        if "connection" not in manifest and "connection" not in experiment:
+            args.connection = (
+                "chiplet_custom" if manifest["system"].get("links") else "xbar"
+            )
+    else:
+        args.system_spec = None
+        args.configuration = manifest.get("configuration", args.configuration)
     if not isinstance(args.initiator_configs, dict):
         raise ValueError("initiators must be an object keyed by role")
     args.config_manifest = manifest
@@ -103,18 +114,41 @@ def resolved_manifest(args, profiles):
         if getattr(args, "workload_size", "default") != "default":
             result["workload"]["size"] = args.workload_size
     result["configuration"] = args.configuration
-    result["initiators"] = {
-        name: {
-            key: value for key, value in profile.__dict__.items()
-            if key != "initiator"
-        } | {
-            "reads_per_block": profile.reads_per_block,
-            "writes_per_block": profile.writes_per_block,
-            "num_blocks": args.initiator_configs.get(name, {}).get(
-                "num_blocks", profile.work_blocks or args.num_blocks),
+    norm_sys = getattr(args, "normalized_system_spec", None)
+    if norm_sys is not None:
+        result["system"] = norm_sys
+        result["initiators"] = {
+            name: (
+                {
+                    key: value
+                    for key, value in profiles[name].__dict__.items()
+                    if key != "initiator"
+                }
+                | {
+                    "reads_per_block": profiles[name].reads_per_block,
+                    "writes_per_block": profiles[name].writes_per_block,
+                    "num_blocks": inst_spec.get("num_blocks", args.num_blocks),
+                    "role": inst_spec["role"],
+                    "chiplet": inst_spec["chiplet"],
+                }
+                if name in profiles
+                else dict(inst_spec)
+            )
+            for name, inst_spec in norm_sys["initiators"].items()
         }
-        for name, profile in profiles.items()
-    }
+    else:
+        result["initiators"] = {
+            name: {
+                key: value for key, value in profile.__dict__.items()
+                if key != "initiator"
+            } | {
+                "reads_per_block": profile.reads_per_block,
+                "writes_per_block": profile.writes_per_block,
+                "num_blocks": args.initiator_configs.get(name, {}).get(
+                    "num_blocks", profile.work_blocks or args.num_blocks),
+            }
+            for name, profile in profiles.items()
+        }
     result["memory"] = args.memory
     result["connection"] = args.connection
     result["mem_size"] = args.mem_size

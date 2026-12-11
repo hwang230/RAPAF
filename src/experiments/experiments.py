@@ -31,12 +31,15 @@ GEM5_BUILDS = ("Garnet_standalone", "ALL") if sys.platform == "darwin" else ("AL
 GEM5_BINARIES = tuple(GEM5_ROOT / "build" / name / "gem5.opt" for name in GEM5_BUILDS)
 DEFAULT_GEM5 = next((path for path in GEM5_BINARIES if os.access(path, os.X_OK)), GEM5_BINARIES[0])
 SIM = HERE / "src/experiments/heterogeneous_architecture/run_dsp.py"
+from system_builder import normalize_system_spec, parse_memory_size_bytes
+
 SOURCE_FILES = [SIM, HERE / "src/experiments/heterogeneous_architecture/experiment_config.py",
                 HERE / "src/experiments/heterogeneous_architecture/interconnects.py",
                 HERE / "src/experiments/heterogeneous_architecture/memory_targets.py",
                 HERE / "src/experiments/heterogeneous_architecture/workloads.py",
                 HERE / "src/experiments/heterogeneous_architecture/metrics.py",
                 HERE / "src/experiments/heterogeneous_architecture/qos_contracts.py",
+                HERE / "src/experiments/heterogeneous_architecture/system_builder.py",
                 HERE / "src/configuration/configurationA/synthetic_initiator_base.cc",
                 HERE / "src/configuration/interconnect/ChipletLink.py",
                 HERE / "src/configuration/interconnect/chiplet_link.hh",
@@ -112,6 +115,71 @@ def config_id(config):
 def resolved_inputs(manifest):
     """Return only behavior inputs; paths/provenance are deliberately excluded."""
     result = json.loads(canonical(manifest))
+    has_custom_system = "system" in result or result.get("configuration") == "custom"
+    if has_custom_system:
+        if result.get("architecture") == "chiplet":
+            raise ValueError("architecture=chiplet is unsupported/not implemented")
+        if "system" not in result:
+            raise ValueError("configuration='custom' requires a 'system' specification")
+        result.setdefault("configuration", "custom")
+        if result["configuration"] not in ("config_a", "custom"):
+            raise ValueError(f"unsupported configuration: {result['configuration']}")
+        result.setdefault("workload", {"type": "synthetic"})
+        result.setdefault("memory", "simple")
+        result.setdefault("mem_size", "16MiB")
+        result.setdefault("simple_latency", "30ns")
+        result.setdefault("simple_bandwidth", "12.8GiB/s")
+        result.setdefault("sys_clock", "1GHz")
+        result.setdefault("cache_line_size", 64)
+        result.setdefault("timeout", "10ms")
+        result.setdefault("num_blocks", 20)
+        result["system"] = normalize_system_spec(
+            result,
+            cache_line_size=result["cache_line_size"],
+            mem_size_bytes=parse_memory_size_bytes(result["mem_size"]),
+            memory_type=result["memory"],
+        )
+        has_links = bool(result["system"]["links"])
+        default_arch = "chiplet_custom" if has_links else "crossbar"
+        architecture = result.setdefault("architecture", default_arch)
+        if architecture not in ("crossbar", "chiplet_naive", "chiplet_custom", "custom"):
+            raise ValueError(f"unsupported architecture: {architecture}")
+        if architecture == "chiplet_naive":
+            default_conn = "chiplet_naive"
+        elif architecture == "chiplet_custom" or (has_links and architecture != "custom"):
+            default_conn = "chiplet_custom"
+        elif architecture == "custom":
+            default_conn = "custom"
+        else:
+            default_conn = "xbar"
+        result.setdefault("connection", default_conn)
+        if (result["connection"] == "chiplet_naive") != (architecture == "chiplet_naive"):
+            raise ValueError("chiplet_naive requires matching architecture and connection")
+        if has_links and result["connection"] == "xbar":
+            raise ValueError("multi-chiplet system with links cannot use connection='xbar'")
+        result.setdefault("interconnect", {})
+        interconnect_defaults = {"width": 16, "frontend_latency": 1, "forward_latency": 1,
+                                 "response_latency": 1}
+        if architecture == "chiplet_naive":
+            interconnect_defaults.update(CHIPLET_INTERCONNECT_DEFAULTS)
+        result["interconnect"] = {**interconnect_defaults, **result["interconnect"]}
+        if architecture == "chiplet_naive":
+            flow_control = result["interconnect"].get("flow_control")
+            if flow_control != "none":
+                raise ValueError(
+                    f"unsupported chiplet_naive flow_control: {flow_control!r} "
+                    "(only 'none' is implemented)"
+                )
+        result.setdefault("initiators", {})
+        result["measurement_policy"] = "workload_window_v1"
+        if "qos_contracts" in result:
+            raw_contracts = result["qos_contracts"]
+            if raw_contracts is None or raw_contracts == []:
+                del result["qos_contracts"]
+            else:
+                result["qos_contracts"] = validate_qos_contracts(raw_contracts)
+        return result
+
     architecture=result.setdefault("architecture","crossbar")
     if architecture == "chiplet":
         raise ValueError("architecture=chiplet is unsupported/not implemented")
@@ -242,7 +310,19 @@ def extract_interconnect_metrics(out):
         for canonical_key, aliases in INTERCONNECT_STAT_ALIASES.items()
         for alias in aliases
     }
-    candidates = {}
+    INTERCONNECT_SUM_METRICS = {
+        "packets_traversed",
+        "req_queue_full_stalls",
+        "resp_queue_full_stalls",
+        "retry_requests_sent",
+    }
+    INTERCONNECT_MAX_METRICS = {
+        "peak_req_queue_occupancy",
+        "peak_resp_queue_occupancy",
+    }
+    prepopulated_keys = set(metrics)
+    best_priority = {}
+    per_object_stats = {}
     stat_re = re.compile(r"^(\S+)\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\b")
     for line in section.splitlines():
         match = stat_re.match(line.strip())
@@ -251,7 +331,7 @@ def extract_interconnect_metrics(out):
         stat_name, raw_value = match.group(1), match.group(2)
         leaf = stat_name.rsplit(".", 1)[-1].lower()
         canonical_key = alias_to_key.get(leaf)
-        if canonical_key is None or canonical_key in metrics:
+        if canonical_key is None or canonical_key in prepopulated_keys:
             continue
         lower_path = stat_name.lower()
         priority = 2 if ("chiplet" in lower_path or "link" in lower_path) else 1
@@ -262,11 +342,55 @@ def extract_interconnect_metrics(out):
         coerced = _coerce_link_metric(canonical_key, parsed)
         if coerced is None:
             continue
-        prev = candidates.get(canonical_key)
-        if prev is None or priority >= prev[0]:
-            candidates[canonical_key] = (priority, coerced)
-    for canonical_key, (_, value) in candidates.items():
-        metrics[canonical_key] = value
+        obj_prefix = stat_name.rsplit(".", 1)[0] if "." in stat_name else ""
+        prev_prio = best_priority.get(canonical_key, 0)
+        if priority > prev_prio:
+            best_priority[canonical_key] = priority
+            for obj_map in per_object_stats.values():
+                obj_map.pop(canonical_key, None)
+            per_object_stats.setdefault(obj_prefix, {})[canonical_key] = coerced
+        elif priority == prev_prio:
+            per_object_stats.setdefault(obj_prefix, {})[canonical_key] = coerced
+
+    for canonical_key in INTERCONNECT_SUM_METRICS:
+        if canonical_key in prepopulated_keys:
+            continue
+        vals = [
+            obj_map[canonical_key]
+            for obj_map in per_object_stats.values()
+            if canonical_key in obj_map
+        ]
+        if vals:
+            metrics[canonical_key] = _coerce_link_metric(canonical_key, sum(vals))
+
+    for canonical_key in INTERCONNECT_MAX_METRICS:
+        if canonical_key in prepopulated_keys:
+            continue
+        vals = [
+            obj_map[canonical_key]
+            for obj_map in per_object_stats.values()
+            if canonical_key in obj_map
+        ]
+        if vals:
+            metrics[canonical_key] = _coerce_link_metric(canonical_key, max(vals))
+
+    if "mean_link_traversal_ticks" not in prepopulated_keys:
+        weighted_sum = 0.0
+        total_packets = 0.0
+        unweighted_vals = []
+        for obj_map in per_object_stats.values():
+            if "mean_link_traversal_ticks" not in obj_map:
+                continue
+            mean_val = float(obj_map["mean_link_traversal_ticks"])
+            unweighted_vals.append(mean_val)
+            pkts = obj_map.get("packets_traversed")
+            if isinstance(pkts, (int, float)) and pkts > 0:
+                weighted_sum += pkts * mean_val
+                total_packets += pkts
+        if total_packets > 0:
+            metrics["mean_link_traversal_ticks"] = weighted_sum / total_packets
+        elif unweighted_vals:
+            metrics["mean_link_traversal_ticks"] = sum(unweighted_vals) / len(unweighted_vals)
     return metrics
 
 
@@ -303,12 +427,17 @@ def run_one(manifest, gem5, out, timeout, *, identity=None):
                   **identity, "gem5_binary": str(gem5_path),
                   "host": platform.platform(), "python": sys.version}
     (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+    expected_roles = (
+        tuple(config["system"]["initiators"].keys())
+        if "system" in config
+        else ("dsp", "npu", "mcu")
+    )
     summaries = {}
-    for role in ("dsp", "npu", "mcu"):
+    for role in expected_roles:
         p = out / f"{role}_summary.json"
         if p.exists():
             summaries[role] = load(p)
-    complete = (code == 0 and len(summaries) == 3 and
+    complete = (code == 0 and len(summaries) == len(expected_roles) and
                 all(s.get("verification_passed") == 1 and
                     s.get("requests", {}).get("accepted") == s.get("requests", {}).get("completed")
                     for s in summaries.values()))
@@ -454,7 +583,11 @@ def compare(reference, actual):
                 check("memory."+path,rv,av,exact=isinstance(rv,int) and isinstance(av,int),unit=unit)
             elif rv != av:
                 errors.append(("memory."+path,rv,av))
-    for role in ("dsp", "npu", "mcu"):
+    expected_roles = (
+        tuple(reference.get("configuration", {}).get("system", {}).get("initiators", {}).keys())
+        or ("dsp", "npu", "mcu")
+    )
+    for role in expected_roles:
         rs, ac = reference.get("initiators", {}).get(role), actual.get("initiators", {}).get(role)
         if not rs or not ac:
             errors.append((f"initiators.{role}", bool(rs), bool(ac))); continue
@@ -867,7 +1000,12 @@ def run_sweep(manifest_path, gem5, output, parameter, raw_values, timeout, *,
                 (read_count * (lat.get("mean_read") or 0) + write_count * (lat.get("mean_write") or 0)) / total
                 if total else None
             )
-        for role in ("dsp", "npu", "mcu"):
+        percentile_roles = (
+            tuple(base["system"]["initiators"].keys())
+            if "system" in base
+            else ("dsp", "npu", "mcu")
+        )
+        for role in percentile_roles:
             latency = result["initiators"].get(role, {}).get("latency_ticks", {})
             for direction in ("read", "write"):
                 for percentile in ("p50", "p95", "p99"):
