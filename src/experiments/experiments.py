@@ -20,6 +20,12 @@ import uuid
 SCHEMA = 1
 POLICY = {"version": 1, "rtol": 1e-6, "atol_ns": 1e-6, "atol_GBps": 1e-6}
 HERE = pathlib.Path(__file__).resolve().parents[2]
+HETERO_DIR = HERE / "src/experiments/heterogeneous_architecture"
+if str(HETERO_DIR) not in sys.path:
+    sys.path.insert(0, str(HETERO_DIR))
+
+from qos_contracts import evaluate_qos_contracts, validate_qos_contracts
+
 GEM5_ROOT = HERE.parent / "gem5"
 GEM5_BUILDS = ("Garnet_standalone", "ALL") if sys.platform == "darwin" else ("ALL", "Garnet_standalone")
 GEM5_BINARIES = tuple(GEM5_ROOT / "build" / name / "gem5.opt" for name in GEM5_BUILDS)
@@ -30,6 +36,7 @@ SOURCE_FILES = [SIM, HERE / "src/experiments/heterogeneous_architecture/experime
                 HERE / "src/experiments/heterogeneous_architecture/memory_targets.py",
                 HERE / "src/experiments/heterogeneous_architecture/workloads.py",
                 HERE / "src/experiments/heterogeneous_architecture/metrics.py",
+                HERE / "src/experiments/heterogeneous_architecture/qos_contracts.py",
                 HERE / "src/configuration/configurationA/synthetic_initiator_base.cc",
                 HERE / "src/configuration/interconnect/ChipletLink.py",
                 HERE / "src/configuration/interconnect/chiplet_link.hh",
@@ -136,6 +143,12 @@ def resolved_inputs(manifest):
     result.setdefault("initiators", {})
     result.setdefault("num_blocks", 20)
     result["measurement_policy"] = "workload_window_v1"
+    if "qos_contracts" in result:
+        raw_contracts = result["qos_contracts"]
+        if raw_contracts is None or raw_contracts == []:
+            del result["qos_contracts"]
+        else:
+            result["qos_contracts"] = validate_qos_contracts(raw_contracts)
     return result
 
 
@@ -349,8 +362,43 @@ def run_one(manifest, gem5, out, timeout, *, identity=None):
               "measurement_window": "existing workload window: first accepted work read through final work write response; excludes initialization and verification"},
               "units": {"payload": "bytes", "throughput_GBps": "decimal GB/s", "latency": "ticks"},
               "metrics_missing": {"generated_request_count": "generator does not expose an independent generated count"}}
-    (out / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    if "qos_contracts" in config:
+        if summaries and ticks_per_second and ticks_per_second > 0:
+            try:
+                qos_report = evaluate_qos_contracts(
+                    config["qos_contracts"],
+                    summaries,
+                    ticks_per_second,
+                    manifest_initiators=config.get("initiators"),
+                )
+            except ValueError as exc:
+                qos_report = _failed_qos_report(config["qos_contracts"], str(exc))
+        else:
+            qos_report = _failed_qos_report(
+                config["qos_contracts"],
+                "simulation did not produce complete initiator summaries or tick frequency",
+            )
+        result["qos"] = qos_report
+        result["qos_passed"] = False if qos_report["hard_failed"] else bool(qos_report["qos_passed"])
+    (out / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return result
+
+
+def _failed_qos_report(contracts, reason):
+    hard_n = sum(1 for c in contracts if c.get("mode") == "hard")
+    soft_n = sum(1 for c in contracts if c.get("mode") == "soft")
+    be_n = sum(1 for c in contracts if c.get("mode") == "best_effort")
+    return {
+        "contracts_evaluated": 0,
+        "qos_passed": False if hard_n > 0 else False,
+        "hard_failed": hard_n > 0,
+        "soft_failed": soft_n > 0,
+        "hard_failure_count": hard_n,
+        "soft_failure_count": soft_n,
+        "best_effort_miss_count": be_n,
+        "results": [],
+        "error": reason,
+    }
 
 
 def compare(reference, actual):
@@ -468,6 +516,12 @@ def validate_sweep_value(parameter, value):
 
 
 def set_dotted(obj, key, value):
+    if key == "qos_contracts":
+        if value is None or value == []:
+            obj.pop("qos_contracts", None)
+        else:
+            obj["qos_contracts"] = validate_qos_contracts(value)
+        return
     parts = key.split(".")
     cur = obj
     for part in parts[:-1]:
@@ -491,8 +545,10 @@ def set_dotted(obj, key, value):
 def plan_grid(path):
     suite = load(path)
     base = resolved_inputs(load(path.parent / suite["manifest"]))
-    for key, value in suite["overrides"].items():
+    for key, value in suite.get("overrides", {}).items():
         set_dotted(base, key, value)
+    if "qos_contracts" in suite:
+        set_dotted(base, "qos_contracts", suite["qos_contracts"])
 
     axes = suite["axes"]
     if not axes or any(not isinstance(values, list) or not values for values in axes.values()):
@@ -531,7 +587,7 @@ def main():
         q = sub.add_parser(action); q.add_argument("--manifest", required=True); q.add_argument("--gem5", default=str(DEFAULT_GEM5)); q.add_argument("--output", required=True)
         if action == "check": q.add_argument("--reference", required=True)
         q.add_argument("--timeout", type=float, default=120)
-    q = sub.add_parser("sweep"); q.add_argument("--manifest", required=True); q.add_argument("--gem5", default=str(DEFAULT_GEM5)); q.add_argument("--output", required=True); q.add_argument("--parameter", required=True); q.add_argument("--values", required=True); q.add_argument("--dry-run", action="store_true"); q.add_argument("--timeout", type=float, default=120)
+    q = sub.add_parser("sweep"); q.add_argument("--manifest", required=True); q.add_argument("--gem5", default=str(DEFAULT_GEM5)); q.add_argument("--output", required=True); q.add_argument("--parameter", required=True); q.add_argument("--values", required=True); q.add_argument("--dry-run", action="store_true"); q.add_argument("--stop-on-hard-qos", action="store_true"); q.add_argument("--timeout", type=float, default=120)
     q = sub.add_parser("plan-grid", help="Print resolved grid manifests without running gem5")
     q.add_argument("--suite", type=pathlib.Path, required=True)
     q = sub.add_parser("run-grid", help="Run or resume a suite and write its consolidated sweep.csv")
@@ -539,6 +595,7 @@ def main():
     q.add_argument("--output-root", type=pathlib.Path, required=True)
     q.add_argument("--gem5", type=pathlib.Path, default=DEFAULT_GEM5)
     q.add_argument("--timeout", type=float, default=120)
+    q.add_argument("--stop-on-hard-qos", action="store_true")
     q = sub.add_parser("plot-grid", help="Plot Suite A, B, or C results as heatmaps")
     q.add_argument("--suite", type=pathlib.Path, required=True)
     q.add_argument("--results-root", type=pathlib.Path, required=True)
@@ -553,7 +610,7 @@ def main():
     q.add_argument("--results-root", type=pathlib.Path, required=True)
     q.add_argument("--output", type=pathlib.Path, required=True)
     q = sub.add_parser("report"); q.add_argument("--results", required=True); q.add_argument("--output", required=True)
-    q = sub.add_parser("resume"); q.add_argument("--manifest", required=True); q.add_argument("--gem5", default=str(DEFAULT_GEM5)); q.add_argument("--output-root", required=True); q.add_argument("--timeout", type=float, default=120)
+    q = sub.add_parser("resume"); q.add_argument("--manifest", required=True); q.add_argument("--gem5", default=str(DEFAULT_GEM5)); q.add_argument("--output-root", required=True); q.add_argument("--timeout", type=float, default=120); q.add_argument("--stop-on-hard-qos", action="store_true")
     q = sub.add_parser("regression"); q.add_argument("--suite", required=True); q.add_argument("--gem5", default=str(DEFAULT_GEM5)); q.add_argument("--output-root", required=True); q.add_argument("--timeout", type=float, default=120)
     args = p.parse_args()
     if args.action == "plan-grid":
@@ -561,7 +618,7 @@ def main():
         print(json.dumps({"count": len(points), "points": points}, indent=2))
         return 0
     if args.action == "run-grid":
-        return run_grid(args.suite, args.gem5, args.output_root, args.timeout)
+        return run_grid(args.suite, args.gem5, args.output_root, args.timeout, stop_on_hard_qos=args.stop_on_hard_qos)
     if args.action == "plot-grid":
         plot_grid(args.suite, args.results_root, args.output, args.metric)
         return 0
@@ -575,88 +632,41 @@ def main():
         result = run_one(load(args.manifest), args.gem5, pathlib.Path(args.output), args.timeout)
         if args.action == "record-reference":
             result["regression_status"] = "reference"
-            (pathlib.Path(args.output) / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False)+"\n")
+            (pathlib.Path(args.output) / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
             target = pathlib.Path(args.output).with_name(pathlib.Path(args.output).name + "-reference.json")
-            target.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n"); print(target)
+            target.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8"); print(target)
             return 0 if result["simulation_passed"] else 1
         if args.action == "check":
             ref = load(args.reference); diff = compare(ref, result); dest = pathlib.Path(args.output) / "regression.json"
             result["regression_status"] = "regression_passed" if diff["passed"] else "regression_failed"
-            (pathlib.Path(args.output) / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False)+"\n")
-            dest.write_text(json.dumps(diff, indent=2) + "\n")
+            (pathlib.Path(args.output) / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+            dest.write_text(json.dumps(diff, indent=2) + "\n", encoding="utf-8")
             failed = sum(item["status"] != "PASS" for item in diff["metrics"])
             print(f"regression {'PASS' if diff['passed'] else 'FAIL'}: {len(diff['metrics'])-failed}/{len(diff['metrics'])} metrics passed; {len(diff['comparison_errors'])} compatibility errors; report={dest}")
             return 0 if diff["passed"] else 1
-        print(json.dumps({"configuration_id": result["configuration_id"], "simulation_passed": result["simulation_passed"], "output": args.output}, indent=2)); return 0 if result["simulation_passed"] else 1
+        summary = {"configuration_id": result["configuration_id"], "simulation_passed": result["simulation_passed"], "output": args.output}
+        if "qos_passed" in result:
+            summary["qos_passed"] = result["qos_passed"]
+        print(json.dumps(summary, indent=2))
+        return 0 if (result["simulation_passed"] and result.get("qos_passed", True)) else 1
     if args.action == "sweep":
-        base = resolved_inputs(load(args.manifest)); values = json.loads(args.values)
-        if not isinstance(values, list) or not values: raise ValueError("--values must be a nonempty JSON list")
-        if args.parameter not in SWEEP_PARAMETERS:
-            raise ValueError(f"supported sweep parameters are: {', '.join(sorted(SWEEP_PARAMETERS))}")
-        if args.parameter in CHIPLET_SWEEP_PARAMETERS and base["architecture"] != "chiplet_naive":
-            raise ValueError(f"{args.parameter} sweep requires architecture='chiplet_naive'")
-        nominal = nominal_sweep_value(base, args.parameter)
-        if nominal not in values: values.append(nominal)
-        points = []
-        for value in values:
-            validate_sweep_value(args.parameter, value)
-            candidate = json.loads(canonical(base)); set_dotted(candidate, args.parameter, value); cid = config_id(candidate)
-            if cid not in [pnt["id"] for pnt in points]: points.append({"id": cid, "value": value, "manifest": candidate})
-        print(f"{len(points)} unique simulations")
-        for point in points: print(f"{args.parameter}={point['value']} id={point['id']}")
-        if args.dry_run: return 0
-        root = pathlib.Path(args.output); root.mkdir(parents=True, exist_ok=False); rows=[]
-        for point in points:
-            result = run_one(point["manifest"], args.gem5, root / point["id"], args.timeout)
-            result["sweep_parameter"], result["sweep_value"] = args.parameter, point["value"]
-            (root / point["id"] / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False)+"\n")
-            row={"parameter":args.parameter,"value":point["value"],"configuration_id":point["id"],"simulation_passed":result["simulation_passed"],"regression_status":"not_baselined","throughput_GBps":result["aggregate"]["throughput_GBps"],"mean_latency_ticks":result["aggregate"]["mean_latency_ticks"],"completion_ticks":result["aggregate"]["completion_ticks"],"wall_seconds":result["wall_seconds"],"output":point["id"]}
-            link_metrics = result.get("interconnect_metrics") or {}
-            for key in INTERCONNECT_STAT_ALIASES:
-                row[key] = link_metrics.get(key)
-            for role, summary in result["initiators"].items():
-                row[role+"_mean_read_ticks"] = summary.get("latency_ticks",{}).get("mean_read")
-                row[role+"_mean_write_ticks"] = summary.get("latency_ticks",{}).get("mean_write")
-                counts=summary.get("requests",{})
-                read_count=counts.get("work_reads_completed",0); write_count=counts.get("work_writes_completed",0)
-                lat=summary.get("latency_ticks",{})
-                total=read_count+write_count
-                row[role+"_mean_latency_ticks"] = ((read_count*(lat.get("mean_read") or 0)+write_count*(lat.get("mean_write") or 0))/total if total else None)
-            for role in ("dsp", "npu", "mcu"):
-                latency = result["initiators"].get(role, {}).get("latency_ticks", {})
-                for direction in ("read", "write"):
-                    for percentile in ("p50", "p95", "p99"):
-                        metric = f"{percentile}_{direction}"
-                        row[f"{role}_{metric}_ticks"] = latency.get(metric)
-            rows.append(row)
-        with (root/"sweep.csv").open("w",newline="") as f:
-            w=csv.DictWriter(f,fieldnames=rows[0].keys()); w.writeheader(); w.writerows(rows)
-        (root/"sweep.json").write_text(json.dumps({"schema_version":SCHEMA,"parameter":args.parameter,"results":rows},indent=2)+"\n")
-        memory=base["memory"]+(f", {base['simple_latency']} SimpleMemory" if base["memory"]=="simple" else "")
-        fixed=f"{base['architecture']} {base['workload'].get('kernel', base['workload'].get('type', 'synthetic'))} DSP/NPU/MCU; {memory}; {base['sys_clock']}; {base['num_blocks']} blocks"
-        title=f"Completed payload throughput (decimal GB/s) | {fixed}"
-        write_svg(root/"throughput.svg", rows, "throughput_GBps", title, args.parameter)
-        write_latency_svg(root/"mean_latency.svg", rows, f"Per-initiator mean response latency (ticks) | {fixed}", args.parameter)
-        write_raster_plots(root, rows, fixed, args.parameter)
-        return 0 if all(r["simulation_passed"] for r in rows) else 1
+        return run_sweep(
+            args.manifest, args.gem5, args.output, args.parameter, args.values,
+            args.timeout, dry_run=args.dry_run, stop_on_hard_qos=args.stop_on_hard_qos,
+        )
     if args.action == "report":
         paths=[pathlib.Path(x) for x in json.loads(args.results)]; rows=[load(x) for x in paths]
         out=pathlib.Path(args.output); out.mkdir(parents=True,exist_ok=True)
         fields=["run_id","configuration_id","simulation_passed","regression_status","backend_id","throughput_GBps"]
-        with (out/"summary.csv").open("w",newline="") as f:
+        with (out/"summary.csv").open("w",newline="",encoding="utf-8") as f:
             w=csv.DictWriter(f,fieldnames=fields); w.writeheader(); w.writerows([{k:r.get(k) for k in fields} for r in rows])
         write_svg(out/"summary.svg",[{"value":r.get("configuration_id"),"simulation_passed":r.get("simulation_passed"),"throughput_GBps":r.get("aggregate",{}).get("throughput_GBps"),"mean_latency_ticks":r.get("aggregate",{}).get("mean_latency_ticks")} for r in rows])
         return 0
     if args.action == "resume":
-        config=resolved_inputs(load(args.manifest)); cid=config_id(config); root=pathlib.Path(args.output_root)
-        identity = run_identity(args.gem5)
-        matches = reusable_results(root, identity, {cid})
-        if cid in matches:
-            print(f"reused successful matching result: {matches[cid][0].parent}"); return 0
-        root.mkdir(parents=True,exist_ok=True); out=root/(cid+"-"+uuid.uuid4().hex[:8])
-        result=run_one(config,args.gem5,out,args.timeout,identity=identity)
-        print(f"created fresh result: {out} (simulation_passed={result['simulation_passed']})")
-        return 0 if result["simulation_passed"] else 1
+        return run_resume(
+            args.manifest, args.gem5, args.output_root, args.timeout,
+            stop_on_hard_qos=args.stop_on_hard_qos,
+        )
     if args.action == "regression":
         suite_path=pathlib.Path(args.suite).resolve(); suite=load(suite_path)
         cases=suite.get("cases")
@@ -770,20 +780,175 @@ def grid_metric_values(result, path):
 GRID_LINK_FIELDS = (
     "link_delay", "link_bandwidth", "req_queue_size", "resp_queue_size", "flow_control",
 )
+GRID_QOS_FIELDS = (
+    "qos_passed", "hard_failed", "soft_failed",
+    "hard_failure_count", "soft_failure_count", "best_effort_miss_count",
+)
 GRID_ROW_FIELDS = (
     "configuration_id", "architecture", "memory", "workload", "workload_size",
-    "npu_max_outstanding", *GRID_LINK_FIELDS, "simulation_passed", "exit_status",
-    "reused", "result_path", *GRID_METRICS,
+    "npu_max_outstanding", *GRID_LINK_FIELDS, "simulation_passed", *GRID_QOS_FIELDS,
+    "exit_status", "reused", "result_path", *GRID_METRICS,
 )
 
 
-def run_grid(suite, gem5, root, timeout):
+def run_sweep(manifest_path, gem5, output, parameter, raw_values, timeout, *,
+              dry_run=False, stop_on_hard_qos=False):
+    raw_manifest = manifest_path if isinstance(manifest_path, dict) else load(manifest_path)
+    base = resolved_inputs(raw_manifest)
+    values = raw_values if isinstance(raw_values, list) else json.loads(raw_values)
+    if not isinstance(values, list) or not values:
+        raise ValueError("--values must be a nonempty JSON list")
+    if parameter not in SWEEP_PARAMETERS:
+        raise ValueError(f"supported sweep parameters are: {', '.join(sorted(SWEEP_PARAMETERS))}")
+    if parameter in CHIPLET_SWEEP_PARAMETERS and base["architecture"] != "chiplet_naive":
+        raise ValueError(f"{parameter} sweep requires architecture='chiplet_naive'")
+    values = list(values)
+    nominal = nominal_sweep_value(base, parameter)
+    if nominal not in values:
+        values.append(nominal)
+    points = []
+    for value in values:
+        validate_sweep_value(parameter, value)
+        candidate = json.loads(canonical(base))
+        set_dotted(candidate, parameter, value)
+        cid = config_id(candidate)
+        if cid not in [pnt["id"] for pnt in points]:
+            points.append({"id": cid, "value": value, "manifest": candidate})
+    print(f"{len(points)} unique simulations")
+    for point in points:
+        print(f"{parameter}={point['value']} id={point['id']}")
+    if dry_run:
+        return 0
+    root = pathlib.Path(output)
+    root.mkdir(parents=True, exist_ok=False)
+    rows = []
+    hard_qos_failures = 0
+    stopped_early = False
+    for point in points:
+        result = run_one(point["manifest"], gem5, root / point["id"], timeout)
+        result["sweep_parameter"], result["sweep_value"] = parameter, point["value"]
+        (root / point["id"] / "results.json").write_text(
+            json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        row = {
+            "parameter": parameter,
+            "value": point["value"],
+            "configuration_id": point["id"],
+            "simulation_passed": result["simulation_passed"],
+            "regression_status": "not_baselined",
+            "throughput_GBps": result["aggregate"]["throughput_GBps"],
+            "mean_latency_ticks": result["aggregate"]["mean_latency_ticks"],
+            "completion_ticks": result["aggregate"]["completion_ticks"],
+            "wall_seconds": result["wall_seconds"],
+            "output": point["id"],
+        }
+        if "qos" in result:
+            qos = result["qos"]
+            row["qos_passed"] = result.get("qos_passed")
+            row["hard_failed"] = qos.get("hard_failed")
+            row["soft_failed"] = qos.get("soft_failed")
+            row["hard_failure_count"] = qos.get("hard_failure_count")
+            row["soft_failure_count"] = qos.get("soft_failure_count")
+            row["best_effort_miss_count"] = qos.get("best_effort_miss_count")
+            if qos.get("hard_failed") is True:
+                hard_qos_failures += 1
+        link_metrics = result.get("interconnect_metrics") or {}
+        for key in INTERCONNECT_STAT_ALIASES:
+            row[key] = link_metrics.get(key)
+        for role, summary in result["initiators"].items():
+            row[role + "_mean_read_ticks"] = summary.get("latency_ticks", {}).get("mean_read")
+            row[role + "_mean_write_ticks"] = summary.get("latency_ticks", {}).get("mean_write")
+            counts = summary.get("requests", {})
+            read_count = counts.get("work_reads_completed", 0)
+            write_count = counts.get("work_writes_completed", 0)
+            lat = summary.get("latency_ticks", {})
+            total = read_count + write_count
+            row[role + "_mean_latency_ticks"] = (
+                (read_count * (lat.get("mean_read") or 0) + write_count * (lat.get("mean_write") or 0)) / total
+                if total else None
+            )
+        for role in ("dsp", "npu", "mcu"):
+            latency = result["initiators"].get(role, {}).get("latency_ticks", {})
+            for direction in ("read", "write"):
+                for percentile in ("p50", "p95", "p99"):
+                    metric = f"{percentile}_{direction}"
+                    row[f"{role}_{metric}_ticks"] = latency.get(metric)
+        rows.append(row)
+        if stop_on_hard_qos and (result.get("qos") or {}).get("hard_failed") is True:
+            stopped_early = True
+            break
+
+    with (root / "sweep.csv").open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=rows[0].keys())
+        w.writeheader()
+        w.writerows(rows)
+    sweep_payload = {
+        "schema_version": SCHEMA,
+        "parameter": parameter,
+        "hard_qos_failures": hard_qos_failures,
+        "stopped_on_hard_qos": stopped_early,
+        "results": rows,
+    }
+    (root / "sweep.json").write_text(json.dumps(sweep_payload, indent=2) + "\n", encoding="utf-8")
+    memory = base["memory"] + (f", {base['simple_latency']} SimpleMemory" if base["memory"] == "simple" else "")
+    fixed = (
+        f"{base['architecture']} {base['workload'].get('kernel', base['workload'].get('type', 'synthetic'))} "
+        f"DSP/NPU/MCU; {memory}; {base['sys_clock']}; {base['num_blocks']} blocks"
+    )
+    title = f"Completed payload throughput (decimal GB/s) | {fixed}"
+    write_svg(root / "throughput.svg", rows, "throughput_GBps", title, parameter)
+    write_latency_svg(root / "mean_latency.svg", rows, f"Per-initiator mean response latency (ticks) | {fixed}", parameter)
+    write_raster_plots(root, rows, fixed, parameter)
+    return 0 if (all(r["simulation_passed"] for r in rows) and hard_qos_failures == 0 and not stopped_early) else 1
+
+
+def run_resume(manifest_path, gem5, output_root, timeout, *, stop_on_hard_qos=False):
+    loaded = load(manifest_path) if not isinstance(manifest_path, dict) else manifest_path
+    if not isinstance(manifest_path, dict) and "manifest" in loaded and "axes" in loaded:
+        return run_grid(
+            pathlib.Path(manifest_path), pathlib.Path(gem5), pathlib.Path(output_root),
+            timeout, stop_on_hard_qos=stop_on_hard_qos,
+        )
+    config = resolved_inputs(loaded)
+    cid = config_id(config)
+    root = pathlib.Path(output_root)
+    identity = run_identity(gem5)
+    matches = reusable_results(root, identity, {cid})
+    if cid in matches:
+        path, result = matches[cid]
+        hard_failed = bool((result.get("qos") or {}).get("hard_failed"))
+        print(f"reused successful matching result: {path.parent}")
+        return 0 if not hard_failed else 1
+    if stop_on_hard_qos and root.exists():
+        for res_path in sorted(root.rglob("results.json")):
+            try:
+                prior = load(res_path)
+                prov = load(res_path.with_name("provenance.json"))
+            except (OSError, ValueError):
+                continue
+            if all(prov.get(k) == v for k, v in identity.items()) and (prior.get("qos") or {}).get("hard_failed") is True:
+                print(f"stopped on prior hard QoS failure: {res_path.parent}")
+                return 1
+    root.mkdir(parents=True, exist_ok=True)
+    out = root / (cid + "-" + uuid.uuid4().hex[:8])
+    result = run_one(config, gem5, out, timeout, identity=identity)
+    print(f"created fresh result: {out} (simulation_passed={result['simulation_passed']})")
+    return 0 if (result["simulation_passed"] and result.get("qos_passed", True)) else 1
+
+
+def run_grid(suite, gem5, root, timeout, *, stop_on_hard_qos=False):
     points = plan_grid(suite)
+    gem5 = pathlib.Path(gem5)
+    root = pathlib.Path(root)
     if not gem5.is_file() or not os.access(gem5, os.X_OK):
         raise ValueError(f"gem5 binary is missing or not executable: {gem5}; pass --gem5 to override")
     identity = run_identity(gem5)
     matches = reusable_results(root, identity, {point["configuration_id"] for point in points})
     rows = []
+    hard_qos_failures = 0
+    soft_qos_failures = 0
+    best_effort_misses = 0
+    stopped_early = False
     for index, point in enumerate(points, 1):
         cid, config = point["configuration_id"], point["manifest"]
         reused = cid in matches
@@ -794,13 +959,31 @@ def run_grid(suite, gem5, root, timeout):
             result = run_one(config, gem5, dest, timeout, identity=identity)
             path = dest / "results.json"
         passed = result["simulation_passed"]
-        print(f"[{index}/{len(points)}] {cid}: {'reused' if reused else ('passed' if passed else 'failed')}",
-              flush=True)
+        qos = result.get("qos")
+        hard_failed = bool(qos and qos.get("hard_failed"))
+        if hard_failed:
+            hard_qos_failures += 1
+        if qos and qos.get("soft_failed"):
+            soft_qos_failures += 1
+        if qos:
+            best_effort_misses += int(qos.get("best_effort_miss_count", 0))
+        status_label = "reused" if reused else ("passed" if passed else "failed")
+        if hard_failed:
+            status_label += " (hard-qos-failed)"
+        print(f"[{index}/{len(points)}] {cid}: {status_label}", flush=True)
         workload = config["workload"]
         npu_ot = config.get("initiators", {}).get("npu", {}).get("max_outstanding")
         if npu_ot is None:
             npu_ot = result.get("initiators", {}).get("npu", {}).get("parameters", {}).get("max_outstanding")
         metrics = grid_metric_values(result, path) if passed else {"wall_seconds": result["wall_seconds"]}
+        qos_fields = {
+            "qos_passed": result.get("qos_passed") if qos is not None else None,
+            "hard_failed": qos.get("hard_failed") if qos is not None else None,
+            "soft_failed": qos.get("soft_failed") if qos is not None else None,
+            "hard_failure_count": qos.get("hard_failure_count") if qos is not None else None,
+            "soft_failure_count": qos.get("soft_failure_count") if qos is not None else None,
+            "best_effort_miss_count": qos.get("best_effort_miss_count") if qos is not None else None,
+        }
         rows.append({
             "configuration_id": cid,
             "architecture": config["architecture"],
@@ -810,12 +993,17 @@ def run_grid(suite, gem5, root, timeout):
             "npu_max_outstanding": npu_ot,
             **{field: config["interconnect"].get(field) for field in GRID_LINK_FIELDS},
             "simulation_passed": passed,
+            **qos_fields,
             "exit_status": result["exit_status"],
             "reused": reused,
             "result_path": str(path.relative_to(root)),
             **metrics,
         })
+        if stop_on_hard_qos and hard_failed:
+            stopped_early = True
+            break
 
+    root.mkdir(parents=True, exist_ok=True)
     csv_path = root / "sweep.csv"
     draft = csv_path.with_name(f".sweep-{uuid.uuid4().hex}.csv")
     try:
@@ -827,8 +1015,23 @@ def run_grid(suite, gem5, root, timeout):
     finally:
         draft.unlink(missing_ok=True)
     passed_count = sum(row["simulation_passed"] for row in rows)
-    print(f"{passed_count}/{len(rows)} simulations passed; results: {csv_path}")
-    return 0 if passed_count == len(rows) else 1
+    grid_summary = {
+        "schema_version": SCHEMA,
+        "suite": str(suite),
+        "planned_points": len(points),
+        "evaluated_points": len(rows),
+        "simulation_passed_count": passed_count,
+        "hard_qos_failures": hard_qos_failures,
+        "soft_qos_failures": soft_qos_failures,
+        "best_effort_misses": best_effort_misses,
+        "stopped_on_hard_qos": stopped_early,
+    }
+    (root / "grid_summary.json").write_text(json.dumps(grid_summary, indent=2) + "\n", encoding="utf-8")
+    msg = f"{passed_count}/{len(rows)} simulations passed"
+    if any(row["qos_passed"] is not None for row in rows):
+        msg += f" ({hard_qos_failures} hard QoS failure(s))"
+    print(f"{msg}; results: {csv_path}")
+    return 0 if (passed_count == len(rows) and hard_qos_failures == 0 and not stopped_early) else 1
 
 
 def grid_workload_label(workload):

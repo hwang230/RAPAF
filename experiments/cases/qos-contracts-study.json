@@ -1,0 +1,47 @@
+{
+  "manifest": "chiplet-naive-setting.json",
+  "overrides": {
+    "num_blocks": 32,
+    "memory": "ddr4",
+    "workload": {
+      "type": "ai_kernel",
+      "kernel": "gemm"
+    },
+    "initiators.npu": {},
+    "interconnect.link_delay": "5ns",
+    "interconnect.link_bandwidth": "16GiB/s",
+    "interconnect.req_queue_size": 4,
+    "interconnect.resp_queue_size": 4,
+    "qos_contracts": [
+      {
+        "name": "mcu_control_p95_hard",
+        "target": "mcu",
+        "mode": "hard",
+        "metric": "p95_read_latency_ns",
+        "op": "<=",
+        "threshold": 350.0
+      },
+      {
+        "name": "dsp_realtime_p95_soft",
+        "target": "dsp",
+        "mode": "soft",
+        "metric": "p95_read_latency_ns",
+        "op": "<=",
+        "threshold": 220.0,
+        "max_violation_rate": 0.0
+      },
+      {
+        "name": "npu_gemm_bandwidth_target",
+        "target": "npu",
+        "mode": "best_effort",
+        "metric": "bandwidth_GBps",
+        "op": ">=",
+        "threshold": 7.5
+      }
+    ]
+  },
+  "axes": {
+    "initiators.npu.max_outstanding": [8, 32, 128]
+  },
+  "crossbar_references": false
+}
