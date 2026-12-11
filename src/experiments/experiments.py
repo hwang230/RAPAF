@@ -122,6 +122,7 @@ INITIATOR_SWEEP_RE = re.compile(
     + "|".join(INITIATOR_SWEEP_FIELDS)
     + r")$"
 )
+INITIATOR_DICT_AXIS_RE = re.compile(r"^(?:system\.)?initiators\.([a-zA-Z0-9_]+)$")
 INITIATOR_NOMINAL_DEFAULTS = {
     "dsp": {
         "max_outstanding": 1,
@@ -1063,11 +1064,17 @@ def set_dotted(obj, key, value):
 
 def plan_grid(path):
     suite = load(path)
-    base = resolved_inputs(load(path.parent / suite["manifest"]))
-    for key, value in suite.get("overrides", {}).items():
+    raw_manifest = suite["manifest"]
+    base = resolved_inputs(
+        raw_manifest if isinstance(raw_manifest, dict) else load(path.parent / raw_manifest)
+    )
+    overrides = suite.get("overrides", {})
+    for key, value in overrides.items():
         if is_valid_sweep_parameter(key):
             validate_sweep_value(key, value)
         set_dotted(base, key, value)
+    if "system" in base and overrides:
+        base = resolved_inputs(base)
     if "qos_contracts" in suite:
         set_dotted(base, "qos_contracts", suite["qos_contracts"])
 
@@ -1078,6 +1085,10 @@ def plan_grid(path):
         if key == "workload":
             if any(not isinstance(v, dict) or "type" not in v for v in values):
                 raise ValueError("workload axis values must be JSON objects containing 'type'")
+            continue
+        if INITIATOR_DICT_AXIS_RE.match(key):
+            if any(not isinstance(v, dict) for v in values):
+                raise ValueError(f"{key} axis values must be JSON objects")
             continue
         if not is_valid_sweep_parameter(key):
             raise ValueError(f"unsupported sweep parameter: {key}")

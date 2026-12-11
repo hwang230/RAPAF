@@ -169,3 +169,14 @@ remain fixed. The gem5 tick frequency is taken from the run log, not assumed.
 The direct standalone CLI now defaults to the synthetic workload, and default
 DSP summaries are placed in the run output directory. Manifest-based commands
 remain supported.
+
+## Modular Extensions in `experiments.py`
+
+`src/experiments/experiments.py` composes all four modular extensions while keeping
+`configuration_id` invariant for legacy manifests when `"system"` and
+`"qos_contracts"` are omitted:
+
+- **Multi-chiplet `"system"` manifests & multi-link stats:** `resolved_inputs()` and `run_one()` normalize `"system"` topologies via `system_builder.py`, discover custom initiator summaries dynamically, and aggregate `ChipletLink` counters across all links (`packets_traversed` and stalls summed, peak occupancies maxed, `mean_link_traversal_ticks` packet-weighted).
+- **QoS contracts & early stop:** Evaluates `"qos_contracts"` per run (including `class:<traffic_class>` matching across `initiators` and `system.initiators`) and supports `--stop-on-hard-qos` on `sweep`, `run-grid`, and `resume`.
+- **Fairness & expanded sweep axes:** Attaches `results["fairness"]` to every run and supports `workload.size`, `initiators.<id>.<field>`, and `system.initiators.<id>.<field>` across `max_outstanding`, `min_outstanding`, `num_blocks`, `payload_seed`, `request_spacing`, `compute_delay`, `idle_gap`, `start_offset`, `traffic_class`, `latency_sensitive`, and `adapt_*` parameters (plus `initiators.<id>` / `system.initiators.<id>` object axes in `plan-grid` / `run-grid`).
+- **Combined 4-module study:** `experiments/cases/combined-modular-framework-study.json` exercises a 3-chiplet star/hub (`compute_npu_die`, `compute_rt_die` -> `mem_hub_die` on `ddr4`), `start_offset`, `adapt_mode` (`"none"` vs `"aimd"`), `qos_contracts`, and `fairness` together.

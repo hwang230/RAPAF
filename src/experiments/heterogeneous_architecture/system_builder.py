@@ -17,6 +17,8 @@ from workloads import (
     ROLES,
     WORKLOADS,
     WorkloadProfile,
+    _validate_adaptive_values,
+    normalize_adaptive_overrides,
     profile_for_role,
 )
 
@@ -127,9 +129,12 @@ _STRUCTURAL_INITIATOR_KEYS = frozenset({
     "num_blocks",
     "reads_per_block",
     "role",
-    "traffic_class",
     "workload",
     "writes_per_block",
+})
+
+_ADAPTIVE_OVERRIDE_KEYS = frozenset({
+    "adaptive",
 })
 
 
@@ -284,6 +289,7 @@ class ComponentAdapter:
         connection_name="custom",
         memory_settings="",
         crossbar_settings="none",
+        monitored_link=None,
     ):
         """Instantiate gem5 SimObject(s) and return ``(sim_object, request_ports)``."""
         raise NotImplementedError
@@ -437,6 +443,7 @@ class SyntheticInitiatorAdapter(ComponentAdapter):
             _STRUCTURAL_INITIATOR_KEYS
             | _WORKLOAD_PROFILE_FIELDS
             | _DYNAMIC_KERNEL_OVERRIDE_KEYS
+            | _ADAPTIVE_OVERRIDE_KEYS
         )
         unknown = set(spec) - allowed_keys
         if unknown:
@@ -468,6 +475,9 @@ class SyntheticInitiatorAdapter(ComponentAdapter):
         overrides = {
             k: v for k, v in spec.items() if k not in _STRUCTURAL_INITIATOR_KEYS
         }
+        overrides = normalize_adaptive_overrides(overrides)
+        if traffic_class is not None:
+            overrides["traffic_class"] = traffic_class
         for stream_key in ("read_streams", "write_streams"):
             if stream_key in overrides and isinstance(overrides[stream_key], list):
                 overrides[stream_key] = tuple(overrides[stream_key])
@@ -507,6 +517,14 @@ class SyntheticInitiatorAdapter(ComponentAdapter):
         dynamic_only = set(overrides) & (_DYNAMIC_KERNEL_OVERRIDE_KEYS - _WORKLOAD_PROFILE_FIELDS)
         if is_materialized_profile and not dynamic_only:
             profile = _dict_to_profile(self.kind, overrides)
+            checked = _profile_to_dict(profile)
+            _validate_adaptive_values(self.kind, checked)
+            if (
+                checked["adapt_high_threshold"] != profile.adapt_high_threshold
+                or checked["adapt_low_threshold"] != profile.adapt_low_threshold
+                or checked["adapt_decrease_factor"] != profile.adapt_decrease_factor
+            ):
+                profile = _dict_to_profile(self.kind, checked)
         else:
             profile = profile_for_role(self.kind, workload=wtype, kernel=wkernel, **overrides)
 
@@ -701,6 +719,7 @@ class SyntheticInitiatorAdapter(ComponentAdapter):
         connection_name="custom",
         memory_settings="",
         crossbar_settings="none",
+        monitored_link=None,
     ):
         import m5.objects as m5_objects
 
@@ -745,9 +764,27 @@ class SyntheticInitiatorAdapter(ComponentAdapter):
             kernel_size=profile.kernel_size,
             heads=profile.heads,
             tile_size=profile.tile_size,
+            start_offset=profile.start_offset,
+            traffic_class=profile.traffic_class,
+            latency_sensitive=profile.latency_sensitive,
+            adapt_mode=profile.adapt_mode,
+            adapt_signal=profile.adapt_signal,
+            min_outstanding=profile.min_outstanding,
+            adapt_interval=profile.adapt_interval,
+            adapt_high_threshold=profile.adapt_high_threshold,
+            adapt_low_threshold=profile.adapt_low_threshold,
+            adapt_step_up=profile.adapt_step_up,
+            adapt_step_down=profile.adapt_step_down,
+            adapt_decrease_factor=profile.adapt_decrease_factor,
         )
         if coordinator is not None:
             init_kwargs["coordinator"] = coordinator
+        if (
+            monitored_link is not None
+            and profile.adapt_mode != "none"
+            and profile.adapt_signal in ("link_occupancy", "combined")
+        ):
+            init_kwargs["monitored_link"] = monitored_link
         sim_obj = sim_cls(**init_kwargs)
         setattr(system, instance_id, sim_obj)
         return sim_obj, (sim_obj.port,)
@@ -1416,6 +1453,24 @@ def instantiate_custom_topology(
         setattr(system, f"xbar_{chiplet_id}", xbar)
         xbars[chiplet_id] = xbar
 
+    outgoing_links = {}
+    if active_links:
+        from m5.objects import ChipletLink
+
+        for link_spec in active_links:
+            link_name = link_spec["name"]
+            link_obj = ChipletLink(
+                link_delay=link_spec["link_delay"],
+                link_bandwidth=link_spec["link_bandwidth"],
+                req_queue_size=int(link_spec["req_queue_size"]),
+                resp_queue_size=int(link_spec["resp_queue_size"]),
+                flow_control=link_spec["flow_control"],
+            )
+            setattr(system, link_name, link_obj)
+            xbars[link_spec["src"]].mem_side_ports = link_obj.cpu_side_port
+            link_obj.mem_side_port = xbars[link_spec["dst"]].cpu_side_ports
+            outgoing_links[link_spec["src"]] = link_obj
+
     enabled_ids = list(initiators.keys())
     for instance_id, inst_spec in initiators.items():
         adapter = get_initiator_adapter(inst_spec["role"])
@@ -1436,6 +1491,10 @@ def instantiate_custom_topology(
         else:
             inst_summary = os.path.join(summary_dir, f"{instance_id}_summary.json")
 
+        extra_kwargs = {}
+        if isinstance(adapter, SyntheticInitiatorAdapter):
+            extra_kwargs["monitored_link"] = outgoing_links.get(chiplet_id)
+
         sim_obj, req_ports = adapter.instantiate(
             system,
             instance_id,
@@ -1449,6 +1508,7 @@ def instantiate_custom_topology(
             connection_name=connection_name,
             memory_settings=memory_settings,
             crossbar_settings=xbar_desc,
+            **extra_kwargs,
         )
         if getattr(system, instance_id, None) is not sim_obj:
             setattr(system, instance_id, sim_obj)
@@ -1456,22 +1516,6 @@ def instantiate_custom_topology(
             req_ports = (req_ports,)
         for port in req_ports:
             xbars[chiplet_id].cpu_side_ports = port
-
-    if active_links:
-        from m5.objects import ChipletLink
-
-        for link_spec in active_links:
-            link_name = link_spec["name"]
-            link_obj = ChipletLink(
-                link_delay=link_spec["link_delay"],
-                link_bandwidth=link_spec["link_bandwidth"],
-                req_queue_size=int(link_spec["req_queue_size"]),
-                resp_queue_size=int(link_spec["resp_queue_size"]),
-                flow_control=link_spec["flow_control"],
-            )
-            setattr(system, link_name, link_obj)
-            xbars[link_spec["src"]].mem_side_ports = link_obj.cpu_side_port
-            link_obj.mem_side_port = xbars[link_spec["dst"]].cpu_side_ports
 
     xbars[memory_chiplet].mem_side_ports = memory_target.upstream_port
 

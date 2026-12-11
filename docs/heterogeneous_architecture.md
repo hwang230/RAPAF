@@ -206,8 +206,19 @@ checks for read bursts on both pseudo-channels. A second pair of runs compares
 measured NPU payload bandwidth for DDR4 and HBM2 under the same workload and
 crossbar settings. It also exercises `chiplet_naive` correctness, `ChipletLink`
 statistics, monotonic `link_delay` scaling, small-queue backpressure/retries,
-and invalid `flow_control`/`req_queue_size` rejection. Use `--keep-output` to
+invalid `flow_control`/`req_queue_size` rejection, and custom multi-chiplet
+systems combining `start_offset`, adaptive `aimd` outstanding control,
+`fairness` telemetry, and `qos_contracts`. Use `--keep-output` to
 retain the summaries and native gem5 statistics.
+
+## Modular Framework Extensions
+
+Four composable extensions layer orthogonally on top of the baseline runner:
+
+- **Declarative multi-initiator & multi-chiplet system builder (`src/experiments/heterogeneous_architecture/system_builder.py`):** Accepts a `"system"` manifest section (`"configuration": "custom"`, `"architecture": "chiplet_custom"` or `"crossbar"`) defining arbitrary chiplets, DAG `ChipletLink` hops toward `memory_chiplet`, and initiator instances backed by the pluggable `ComponentAdapter` registry (`SyntheticInitiatorAdapter`, `register_initiator_adapter`), with automatic cache-line/page/HBM2-stripe-aligned non-overlapping address allocation.
+- **Adaptive outstanding-request control & phase offsets (`SyntheticInitiatorBase`, `TrafficRunCoordinator`, `workloads.py`):** Per-initiator `start_offset`, `traffic_class`, `latency_sensitive`, and dynamic concurrency control (`adapt_mode`: `"none"`, `"aimd"`, `"hysteresis"`; `adapt_signal`: `"retry_rate"`, `"latency_ratio"`, `"peer_latency"`, `"link_occupancy"`, `"combined"`) with `min_outstanding`..`max_outstanding` bounds and automatic `monitored_link` wiring on `chiplet_naive` and `chiplet_custom` topologies.
+- **QoS contracts (`src/experiments/heterogeneous_architecture/qos_contracts.py`):** Optional `"qos_contracts"` manifest list targeting specific initiators, `class:<traffic_class>` groups, or `*`, supporting `hard`, `soft` (with `max_violation_rate`), and `best_effort` rules on latency percentiles, bandwidth, or retry/completion ratios.
+- **Fairness & interference telemetry (`src/experiments/heterogeneous_architecture/fairness.py`):** Computes `jains_bandwidth_index`, `jains_request_completion_index`, per-initiator `bandwidth_share`, `read_latency_spread_ratio`, `p95_read_latency_spread_ratio`, `tail_amplification`, `rejection_share`, and `retry_intensity` into `results["fairness"]`.
 
 ## Limits
 

@@ -11,11 +11,13 @@ import json
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 from contextlib import nullcontext
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+EXPERIMENTS_SCRIPT = ROOT / "src" / "experiments" / "experiments.py"
 CONFIG = ROOT / "src" / "experiments" / "heterogeneous_architecture" / "run_dsp.py"
 if not CONFIG.is_file():
     CONFIG = ROOT / "configs" / "heterogeneous_architecture" / "run_dsp.py"
@@ -216,6 +218,120 @@ def compare_memory_bandwidth(gem5, root):
     assert 0 < bandwidth["ddr4"] < bandwidth["hbm2"], bandwidth
 
 
+def check_modular_extensions(gem5, root):
+    manifest = {
+        "architecture": "chiplet_custom",
+        "configuration": "custom",
+        "connection": "chiplet_custom",
+        "memory": "simple",
+        "mem_size": "16MiB",
+        "simple_latency": "30ns",
+        "simple_bandwidth": "12.8GiB/s",
+        "num_blocks": 4,
+        "system": {
+            "name": "acceptance_2die_modular",
+            "chiplets": {
+                "die0": {"width": 16, "frontend_latency": 1, "forward_latency": 1, "response_latency": 1},
+                "mem_die": {"width": 16, "frontend_latency": 1, "forward_latency": 1, "response_latency": 1},
+            },
+            "memory_chiplet": "mem_die",
+            "links": [
+                {
+                    "name": "link_die0_mem",
+                    "src": "die0",
+                    "dst": "mem_die",
+                    "link_delay": "5ns",
+                    "link_bandwidth": "16GiB/s",
+                    "req_queue_size": 4,
+                    "resp_queue_size": 4,
+                    "flow_control": "none",
+                }
+            ],
+            "initiators": {
+                "npu_0": {
+                    "role": "npu",
+                    "chiplet": "die0",
+                    "traffic_class": "bandwidth",
+                    "workload": {"type": "ai_kernel", "kernel": "gemm", "size": "small"},
+                    "num_blocks": 4,
+                    "max_outstanding": 32,
+                    "min_outstanding": 4,
+                    "adapt_mode": "aimd",
+                    "adapt_signal": "combined",
+                    "adapt_interval": "500ns",
+                    "adapt_high_threshold": 0.25,
+                    "adapt_low_threshold": 0.05,
+                    "auto_address": True,
+                },
+                "dsp_0": {
+                    "role": "dsp",
+                    "chiplet": "die0",
+                    "traffic_class": "realtime",
+                    "latency_sensitive": True,
+                    "start_offset": "2us",
+                    "num_blocks": 4,
+                    "workload": {"type": "synthetic"},
+                    "auto_address": True,
+                },
+            },
+        },
+        "qos_contracts": [
+            {
+                "name": "rt_p95_hard",
+                "target": "class:realtime",
+                "mode": "hard",
+                "metric": "p95_read_latency_ns",
+                "op": "<=",
+                "threshold": 500.0,
+            },
+            {
+                "name": "bw_min_best_effort",
+                "target": "class:bandwidth",
+                "mode": "best_effort",
+                "metric": "bandwidth_GBps",
+                "op": ">=",
+                "threshold": 1.0,
+            },
+        ],
+    }
+    manifest_path = root / "modular-extensions-manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    outdir = root / "modular-extensions-run"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(EXPERIMENTS_SCRIPT),
+            "run",
+            "--manifest",
+            str(manifest_path),
+            "--gem5",
+            str(gem5),
+            "--output",
+            str(outdir),
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            f"modular-extensions failed ({completed.returncode}):\n"
+            f"{completed.stdout}\n{completed.stderr}"
+        )
+    result = json.loads((outdir / "results.json").read_text(encoding="utf-8"))
+    assert result["simulation_passed"] is True, result
+    assert result["qos_passed"] is True, result.get("qos")
+    assert result["qos"]["contracts_evaluated"] == 2, result["qos"]
+    assert result["fairness"]["initiator_count"] == 2, result["fairness"]
+    assert result["fairness"]["jains_bandwidth_index"] > 0, result["fairness"]
+    for iid in ("npu_0", "dsp_0"):
+        summary = result["initiators"][iid]
+        assert summary["verification_passed"] == 1, (iid, summary)
+        successful(summary, f"modular-extensions/{iid}")
+    assert result["initiators"]["npu_0"]["adaptive"]["mode"] == "aimd"
+    assert result["initiators"]["dsp_0"]["adaptive"]["start_offset_ticks"] > 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gem5", type=pathlib.Path, required=True)
@@ -320,6 +436,7 @@ def main():
 
         compare_memory_bandwidth(args.gem5, root)
         check_chiplet_naive(args.gem5, root)
+        check_modular_extensions(args.gem5, root)
 
 
 if __name__ == "__main__":

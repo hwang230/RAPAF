@@ -1,0 +1,144 @@
+{
+  "manifest": {
+    "architecture": "chiplet_custom",
+    "configuration": "custom",
+    "connection": "chiplet_custom",
+    "memory": "ddr4",
+    "mem_size": "32MiB",
+    "sys_clock": "1GHz",
+    "cache_line_size": 64,
+    "timeout": "10ms",
+    "num_blocks": 16,
+    "workload": {
+      "type": "ai_kernel",
+      "kernel": "gemm",
+      "size": "small"
+    },
+    "system": {
+      "name": "combined_4module_3die_star",
+      "description": "3-chiplet star/hub combining System Builder, Adaptive Concurrency, QoS Contracts, and Fairness Telemetry.",
+      "chiplets": {
+        "compute_npu_die": {
+          "width": 16,
+          "frontend_latency": 1,
+          "forward_latency": 1,
+          "response_latency": 1
+        },
+        "compute_rt_die": {
+          "width": 16,
+          "frontend_latency": 1,
+          "forward_latency": 1,
+          "response_latency": 1
+        },
+        "mem_hub_die": {
+          "width": 16,
+          "frontend_latency": 1,
+          "forward_latency": 1,
+          "response_latency": 1
+        }
+      },
+      "memory_chiplet": "mem_hub_die",
+      "links": [
+        {
+          "name": "link_npu_hub",
+          "src": "compute_npu_die",
+          "dst": "mem_hub_die",
+          "link_delay": "5ns",
+          "link_bandwidth": "16GiB/s",
+          "req_queue_size": 4,
+          "resp_queue_size": 4,
+          "flow_control": "none"
+        },
+        {
+          "name": "link_rt_hub",
+          "src": "compute_rt_die",
+          "dst": "mem_hub_die",
+          "link_delay": "5ns",
+          "link_bandwidth": "16GiB/s",
+          "req_queue_size": 4,
+          "resp_queue_size": 4,
+          "flow_control": "none"
+        }
+      ],
+      "initiators": {
+        "npu_0": {
+          "role": "npu",
+          "chiplet": "compute_npu_die",
+          "traffic_class": "bandwidth",
+          "workload": {
+            "type": "ai_kernel",
+            "kernel": "gemm",
+            "size": "small"
+          },
+          "num_blocks": 16,
+          "max_outstanding": 64,
+          "min_outstanding": 4,
+          "adapt_mode": "none",
+          "adapt_signal": "combined",
+          "adapt_interval": "500ns",
+          "adapt_high_threshold": 0.25,
+          "adapt_low_threshold": 0.05,
+          "auto_address": true
+        },
+        "dsp_0": {
+          "role": "dsp",
+          "chiplet": "compute_rt_die",
+          "traffic_class": "realtime",
+          "latency_sensitive": true,
+          "start_offset": "20us",
+          "num_blocks": 24,
+          "idle_gap": "200ns",
+          "workload": {
+            "type": "synthetic"
+          },
+          "auto_address": true
+        },
+        "mcu_0": {
+          "role": "mcu",
+          "chiplet": "compute_rt_die",
+          "traffic_class": "control",
+          "latency_sensitive": true,
+          "start_offset": "20us",
+          "num_blocks": 24,
+          "idle_gap": "500ns",
+          "workload": {
+            "type": "synthetic"
+          },
+          "auto_address": true
+        }
+      }
+    }
+  },
+  "overrides": {},
+  "qos_contracts": [
+    {
+      "name": "control_p95_hard",
+      "target": "class:control",
+      "mode": "hard",
+      "metric": "p95_read_latency_ns",
+      "op": "<=",
+      "threshold": 450.0
+    },
+    {
+      "name": "realtime_p95_soft",
+      "target": "class:realtime",
+      "mode": "soft",
+      "metric": "p95_read_latency_ns",
+      "op": "<=",
+      "threshold": 300.0,
+      "max_violation_rate": 0.0
+    },
+    {
+      "name": "bandwidth_min_best_effort",
+      "target": "class:bandwidth",
+      "mode": "best_effort",
+      "metric": "bandwidth_GBps",
+      "op": ">=",
+      "threshold": 4.0
+    }
+  ],
+  "axes": {
+    "system.initiators.npu_0.adapt_mode": ["none", "aimd"]
+  },
+  "crossbar_references": false
+}
