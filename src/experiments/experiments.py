@@ -30,6 +30,11 @@ SOURCE_FILES = [SIM, HERE / "src/experiments/heterogeneous_architecture/experime
                 HERE / "src/experiments/heterogeneous_architecture/memory_targets.py",
                 HERE / "src/experiments/heterogeneous_architecture/workloads.py",
                 HERE / "src/experiments/heterogeneous_architecture/metrics.py",
+                HERE / "src/configuration/configurationA/TrafficRunCoordinator.py",
+                HERE / "src/configuration/configurationA/traffic_run_coordinator.hh",
+                HERE / "src/configuration/configurationA/traffic_run_coordinator.cc",
+                HERE / "src/configuration/configurationA/SyntheticInitiatorBase.py",
+                HERE / "src/configuration/configurationA/synthetic_initiator_base.hh",
                 HERE / "src/configuration/configurationA/synthetic_initiator_base.cc",
                 HERE / "src/configuration/interconnect/ChipletLink.py",
                 HERE / "src/configuration/interconnect/chiplet_link.hh",
@@ -65,11 +70,62 @@ BANDWIDTH_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:[KMGT]i?B|[KMGT]?b)/s$")
 SWEEP_PARAMETERS = {
     "interconnect.width",
     "initiators.npu.max_outstanding",
+    "initiators.npu.min_outstanding",
+    "initiators.npu.adapt_mode",
+    "initiators.npu.adapt_signal",
     "interconnect.link_delay",
     "interconnect.link_bandwidth",
     "interconnect.req_queue_size",
     "interconnect.resp_queue_size",
     "memory",
+}
+INITIATOR_OVERRIDE_KEYS = {
+    "num_blocks",
+    "request_size",
+    "stride",
+    "burst_count",
+    "read_burst_count",
+    "write_burst_count",
+    "request_spacing",
+    "compute_delay",
+    "idle_gap",
+    "max_outstanding",
+    "min_outstanding",
+    "start_offset",
+    "traffic_class",
+    "latency_sensitive",
+    "adapt_mode",
+    "adapt_signal",
+    "adapt_interval",
+    "adapt_high_threshold",
+    "adapt_low_threshold",
+    "adapt_step_up",
+    "adapt_step_down",
+    "adapt_decrease_factor",
+    "adaptive",
+}
+ADAPTIVE_SUBKEYS = {
+    "mode",
+    "adapt_mode",
+    "signal",
+    "adapt_signal",
+    "min_outstanding",
+    "max_outstanding",
+    "interval",
+    "adapt_interval",
+    "high_threshold",
+    "adapt_high_threshold",
+    "low_threshold",
+    "adapt_low_threshold",
+    "step_up",
+    "adapt_step_up",
+    "step_down",
+    "adapt_step_down",
+    "decrease_factor",
+    "adapt_decrease_factor",
+    "start_offset",
+    "traffic_class",
+    "latency_sensitive",
 }
 CHIPLET_SWEEP_PARAMETERS = {
     "interconnect.link_delay",
@@ -136,7 +192,48 @@ def resolved_inputs(manifest):
     result.setdefault("initiators", {})
     result.setdefault("num_blocks", 20)
     result["measurement_policy"] = "workload_window_v1"
+    _validate_resolved_initiators(result)
     return result
+
+
+def _validate_resolved_initiators(config):
+    initiators = config.get("initiators", {})
+    if not isinstance(initiators, dict):
+        raise ValueError("initiators must be a JSON object")
+    if str(HERE / "src/experiments/heterogeneous_architecture") not in sys.path:
+        sys.path.insert(0, str(HERE / "src/experiments/heterogeneous_architecture"))
+    from workloads import resolve_profiles
+
+    workload = config.get("workload", {"type": "synthetic"})
+    if isinstance(workload, str):
+        workload = {"type": workload}
+    if not isinstance(workload, dict):
+        raise ValueError("workload must be a string or JSON object")
+    role_overrides = {
+        role: {k: v for k, v in dict(opts).items() if k != "num_blocks"}
+        for role, opts in initiators.items()
+        if isinstance(opts, dict)
+    }
+    if any(not isinstance(v, dict) for v in initiators.values()):
+        raise ValueError("initiator overrides must be JSON objects")
+    size = workload.get("size", "default")
+    preset = None if size in (None, "", "default") else size
+    profiles = resolve_profiles(
+        workload=workload.get("type", "synthetic"),
+        kernel=workload.get("kernel"),
+        initiators=role_overrides,
+        preset=preset,
+    )
+    connection = config.get("connection", "xbar")
+    for name, profile in profiles.items():
+        if (
+            profile.adapt_mode != "none"
+            and profile.adapt_signal == "link_occupancy"
+            and connection != "chiplet_naive"
+        ):
+            raise ValueError(
+                f"{name}: adapt_signal='link_occupancy' requires connection='chiplet_naive'"
+            )
 
 
 def git_revision(repo):
@@ -443,6 +540,12 @@ def nominal_sweep_value(base, parameter):
         return base["memory"]
     if parameter == "initiators.npu.max_outstanding":
         return base["initiators"].get("npu", {}).get("max_outstanding", 8)
+    if parameter == "initiators.npu.min_outstanding":
+        return base["initiators"].get("npu", {}).get("min_outstanding", 1)
+    if parameter == "initiators.npu.adapt_mode":
+        return base["initiators"].get("npu", {}).get("adapt_mode", "none")
+    if parameter == "initiators.npu.adapt_signal":
+        return base["initiators"].get("npu", {}).get("adapt_signal", "combined")
     if parameter.startswith("interconnect."):
         field = parameter.split(".", 1)[1]
         return base["interconnect"][field]
@@ -451,9 +554,18 @@ def nominal_sweep_value(base, parameter):
 
 def validate_sweep_value(parameter, value):
     if parameter in ("interconnect.width", "initiators.npu.max_outstanding",
+                     "initiators.npu.min_outstanding",
                      "interconnect.req_queue_size", "interconnect.resp_queue_size"):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{parameter} values must be positive integers")
+    elif parameter == "initiators.npu.adapt_mode":
+        if not isinstance(value, str) or value not in ("none", "aimd", "hysteresis"):
+            raise ValueError(f"{parameter} values must be none, aimd, or hysteresis")
+    elif parameter == "initiators.npu.adapt_signal":
+        if not isinstance(value, str) or value not in (
+            "retry_rate", "latency_ratio", "peer_latency", "link_occupancy", "combined"
+        ):
+            raise ValueError(f"invalid {parameter} value: {value!r}")
     elif parameter == "interconnect.link_delay":
         if not isinstance(value, str) or not LATENCY_RE.match(value.strip()):
             raise ValueError(f"{parameter} values must be latency strings like '5ns'")
@@ -469,20 +581,44 @@ def validate_sweep_value(parameter, value):
 
 def set_dotted(obj, key, value):
     parts = key.split(".")
+    if (
+        len(parts) in (3, 4)
+        and parts[0] == "initiators"
+        and parts[1] in ("dsp", "npu", "mcu")
+    ):
+        initiators = obj.setdefault("initiators", {})
+        if not isinstance(initiators, dict):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        role_cfg = initiators.setdefault(parts[1], {})
+        if not isinstance(role_cfg, dict):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        if len(parts) == 3:
+            if parts[2] not in role_cfg and parts[2] not in INITIATOR_OVERRIDE_KEYS:
+                raise ValueError(f"unsupported sweep parameter: {key}")
+            role_cfg[parts[2]] = value
+            return
+        if parts[2] != "adaptive" or parts[3] not in ADAPTIVE_SUBKEYS:
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        adaptive_cfg = role_cfg.setdefault("adaptive", {})
+        if not isinstance(adaptive_cfg, dict):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        adaptive_cfg[parts[3]] = value
+        return
+
     cur = obj
     for part in parts[:-1]:
         if part not in cur and part == "interconnect":
             cur[part] = {"width": 16, "frontend_latency": 1, "forward_latency": 1, "response_latency": 1}
         if part not in cur and part == "initiators":
             cur[part] = {}
-        if part == "npu" and cur is not None and isinstance(cur, dict):
+        if part in ("dsp", "npu", "mcu") and cur is not None and isinstance(cur, dict):
             cur.setdefault(part, {})
         if part not in cur or not isinstance(cur[part], dict):
             raise ValueError(f"unsupported sweep parameter: {key}")
         cur = cur[part]
     if parts[-1] not in cur:
-        if key == "initiators.npu.max_outstanding":
-            cur[parts[-1]] = 8
+        if len(parts) == 2 and parts[0] == "initiators" and parts[1] in ("dsp", "npu", "mcu"):
+            cur[parts[-1]] = {}
         else:
             raise ValueError(f"unsupported sweep parameter: {key}")
     cur[parts[-1]] = value
@@ -502,6 +638,7 @@ def plan_grid(path):
         candidate = json.loads(canonical(base))
         for key, value in zip(axes, combination):
             set_dotted(candidate, key, value)
+        _validate_resolved_initiators(candidate)
         cid = config_id(candidate)
         points[cid] = {"configuration_id": cid, "manifest": candidate}
 

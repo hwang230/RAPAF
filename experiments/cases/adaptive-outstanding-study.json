@@ -1,0 +1,57 @@
+{
+  "manifest": "chiplet-naive-setting.json",
+  "overrides": {
+    "num_blocks": 32,
+    "memory": "ddr4",
+    "interconnect.link_delay": "5ns",
+    "interconnect.link_bandwidth": "16GiB/s",
+    "interconnect.req_queue_size": 4,
+    "interconnect.resp_queue_size": 4,
+    "initiators.dsp.latency_sensitive": true,
+    "initiators.dsp.traffic_class": "latency_sensitive",
+    "initiators.mcu.latency_sensitive": true,
+    "initiators.mcu.traffic_class": "control"
+  },
+  "axes": {
+    "workload": [
+      {"type": "ai_kernel", "kernel": "convolution", "size": "large"},
+      {"type": "ai_kernel", "kernel": "gemm", "size": "large"}
+    ],
+    "initiators.npu": [
+      {
+        "traffic_class": "best_effort",
+        "adapt_mode": "none",
+        "max_outstanding": 64
+      },
+      {
+        "traffic_class": "best_effort",
+        "adapt_mode": "none",
+        "max_outstanding": 16
+      },
+      {
+        "traffic_class": "best_effort",
+        "adapt_mode": "aimd",
+        "adapt_signal": "combined",
+        "min_outstanding": 4,
+        "max_outstanding": 64,
+        "adapt_interval": "1us",
+        "adapt_high_threshold": 0.85,
+        "adapt_low_threshold": 0.25,
+        "adapt_step_up": 2,
+        "adapt_decrease_factor": 0.5
+      },
+      {
+        "traffic_class": "best_effort",
+        "adapt_mode": "hysteresis",
+        "adapt_signal": "combined",
+        "min_outstanding": 4,
+        "max_outstanding": 64,
+        "adapt_interval": "1us",
+        "adapt_high_threshold": 0.85,
+        "adapt_low_threshold": 0.25,
+        "adapt_step_up": 2,
+        "adapt_step_down": 4
+      }
+    ]
+  }
+}

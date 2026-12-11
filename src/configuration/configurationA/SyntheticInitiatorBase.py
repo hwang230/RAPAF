@@ -1,3 +1,4 @@
+from m5.objects.ChipletLink import ChipletLink
 from m5.objects.ClockedObject import ClockedObject
 from m5.params import *
 from m5.proxy import *
@@ -49,3 +50,36 @@ class SyntheticInitiatorBase(ClockedObject):
     kernel_size = Param.Unsigned(3, "Convolution kernel size")
     heads = Param.Unsigned(8, "Attention head count")
     tile_size = Param.Unsigned(16, "AI-kernel tile size")
+    start_offset = Param.Latency(
+        "0ns", "Delay after initialization before first work read"
+    )
+    traffic_class = Param.String("best_effort", "Traffic class metadata")
+    latency_sensitive = Param.Bool(
+        False, "Report latency/burst telemetry to coordinator"
+    )
+    adapt_mode = Param.String("none", "none, aimd, or hysteresis")
+    adapt_signal = Param.String(
+        "combined",
+        "retry_rate, latency_ratio, peer_latency, link_occupancy, or combined",
+    )
+    min_outstanding = Param.Unsigned(1, "Minimum adaptive outstanding limit")
+    adapt_interval = Param.Latency(
+        "1us", "Adaptive controller update interval"
+    )
+    adapt_high_threshold = Param.Float(
+        0.25, "Congestion score threshold to decrease limit"
+    )
+    adapt_low_threshold = Param.Float(
+        0.05, "Congestion score threshold to increase limit"
+    )
+    adapt_step_up = Param.Unsigned(1, "Additive increase per clear interval")
+    adapt_step_down = Param.Unsigned(
+        2, "Additive decrease in hysteresis mode"
+    )
+    adapt_decrease_factor = Param.Float(
+        0.5, "Multiplicative decrease factor in aimd mode"
+    )
+    monitored_link = Param.ChipletLink(
+        NULL, "Optional ChipletLink for queue occupancy signal"
+    )
+

@@ -179,6 +179,14 @@ def validate(args):
     profiles = profiles_for_args(args)
     occupied = []
     for name, profile in profiles.items():
+        if (
+            profile.adapt_mode != "none"
+            and profile.adapt_signal == "link_occupancy"
+            and args.connection != "chiplet_naive"
+        ):
+            raise ValueError(
+                f"{name}: adapt_signal='link_occupancy' requires connection='chiplet_naive'"
+            )
         blocks = int(args.initiator_configs.get(name, {}).get(
             "num_blocks", profile.work_blocks or args.num_blocks))
         if blocks <= 0:
@@ -277,6 +285,44 @@ def build_system(args):
     summary_dir = getattr(m5.options, "outdir", os.getcwd())
     coordinator = TrafficRunCoordinator(expected_agents=len(enabled))
     system.coordinator = coordinator
+
+    if args.connection == "direct":
+        interconnect = None
+    elif args.connection == "xbar":
+        options = args.interconnect_options
+        interconnect = NoncoherentXBarInterconnect(
+            width=int(options.get("width", 16)),
+            frontend_latency=int(options.get("frontend_latency", 1)),
+            forward_latency=int(options.get("forward_latency", 1)),
+            response_latency=int(options.get("response_latency", 1)),
+        )
+        interconnect.build(system)
+    elif args.connection == "chiplet_naive":
+        options = args.interconnect_options
+        interconnect = NaiveChipletInterconnect(
+            width=int(options.get("width", 16)),
+            frontend_latency=int(options.get("frontend_latency", 1)),
+            forward_latency=int(options.get("forward_latency", 1)),
+            response_latency=int(options.get("response_latency", 1)),
+            link_delay=options.get("link_delay", "5ns"),
+            link_bandwidth=options.get("link_bandwidth", "16GiB/s"),
+            req_queue_size=int(options.get("req_queue_size", 16)),
+            resp_queue_size=int(options.get("resp_queue_size", 16)),
+            flow_control=options.get("flow_control", "none"),
+        )
+        interconnect.build(system)
+    else:
+        options = args.interconnect_options
+        topology = "mesh_xy" if args.connection == "chiplet_mesh" else "star"
+        interconnect = CreditBasedChipletInterconnect(
+            topology=topology,
+            width=int(options.get("width", 16)),
+            link_latency=int(options.get("link_latency", 1)),
+            router_latency=int(options.get("router_latency", 1)),
+            buffer_depth=int(options.get("buffer_depth", 8)),
+        )
+        interconnect.build(system)
+
     for name in enabled:
         profile = profiles[name]
         role_options = args.initiator_configs.get(name, {})
@@ -320,55 +366,38 @@ def build_system(args):
             kernel_size=profile.kernel_size,
             heads=profile.heads,
             tile_size=profile.tile_size,
+            start_offset=profile.start_offset,
+            traffic_class=profile.traffic_class,
+            latency_sensitive=profile.latency_sensitive,
+            adapt_mode=profile.adapt_mode,
+            adapt_signal=profile.adapt_signal,
+            min_outstanding=profile.min_outstanding,
+            adapt_interval=profile.adapt_interval,
+            adapt_high_threshold=profile.adapt_high_threshold,
+            adapt_low_threshold=profile.adapt_low_threshold,
+            adapt_step_up=profile.adapt_step_up,
+            adapt_step_down=profile.adapt_step_down,
+            adapt_decrease_factor=profile.adapt_decrease_factor,
         )
         if coordinator is not None:
             init_kwargs["coordinator"] = coordinator
+        if (
+            args.connection == "chiplet_naive"
+            and interconnect is not None
+            and profile.adapt_mode != "none"
+            and profile.adapt_signal in ("link_occupancy", "combined")
+        ):
+            init_kwargs["monitored_link"] = interconnect.link
         setattr(system, name, cls(**init_kwargs))
 
     if args.connection == "direct":
         for name in enabled:
             getattr(system, name).port = target.upstream_port
-        interconnect = None
     elif args.connection == "xbar":
-        options = args.interconnect_options
-        interconnect = NoncoherentXBarInterconnect(
-            width=int(options.get("width", 16)),
-            frontend_latency=int(options.get("frontend_latency", 1)),
-            forward_latency=int(options.get("forward_latency", 1)),
-            response_latency=int(options.get("response_latency", 1)),
-        )
-        interconnect.build(system)
         for name in enabled:
             getattr(system, name).port = interconnect.xbar.cpu_side_ports
         interconnect.connect_downstream(target.upstream_port)
-    elif args.connection == "chiplet_naive":
-        options = args.interconnect_options
-        interconnect = NaiveChipletInterconnect(
-            width=int(options.get("width", 16)),
-            frontend_latency=int(options.get("frontend_latency", 1)),
-            forward_latency=int(options.get("forward_latency", 1)),
-            response_latency=int(options.get("response_latency", 1)),
-            link_delay=options.get("link_delay", "5ns"),
-            link_bandwidth=options.get("link_bandwidth", "16GiB/s"),
-            req_queue_size=int(options.get("req_queue_size", 16)),
-            resp_queue_size=int(options.get("resp_queue_size", 16)),
-            flow_control=options.get("flow_control", "none"),
-        )
-        interconnect.build(system)
-        for name in enabled:
-            getattr(system, name).port = interconnect.cpu_side_ports
-        interconnect.connect_downstream(target.upstream_port)
     else:
-        options = args.interconnect_options
-        topology = "mesh_xy" if args.connection == "chiplet_mesh" else "star"
-        interconnect = CreditBasedChipletInterconnect(
-            topology=topology,
-            width=int(options.get("width", 16)),
-            link_latency=int(options.get("link_latency", 1)),
-            router_latency=int(options.get("router_latency", 1)),
-            buffer_depth=int(options.get("buffer_depth", 8)),
-        )
-        interconnect.build(system)
         for name in enabled:
             getattr(system, name).port = interconnect.cpu_side_ports
         interconnect.connect_downstream(target.upstream_port)
