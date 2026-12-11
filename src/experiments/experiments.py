@@ -20,6 +20,11 @@ import uuid
 SCHEMA = 1
 POLICY = {"version": 1, "rtol": 1e-6, "atol_ns": 1e-6, "atol_GBps": 1e-6}
 HERE = pathlib.Path(__file__).resolve().parents[2]
+if str(HERE / "src/experiments") not in sys.path:
+    sys.path.insert(0, str(HERE / "src/experiments"))
+
+from heterogeneous_architecture.fairness import compute_fairness_metrics
+
 GEM5_ROOT = HERE.parent / "gem5"
 GEM5_BUILDS = ("Garnet_standalone", "ALL") if sys.platform == "darwin" else ("ALL", "Garnet_standalone")
 GEM5_BINARIES = tuple(GEM5_ROOT / "build" / name / "gem5.opt" for name in GEM5_BUILDS)
@@ -30,6 +35,7 @@ SOURCE_FILES = [SIM, HERE / "src/experiments/heterogeneous_architecture/experime
                 HERE / "src/experiments/heterogeneous_architecture/memory_targets.py",
                 HERE / "src/experiments/heterogeneous_architecture/workloads.py",
                 HERE / "src/experiments/heterogeneous_architecture/metrics.py",
+                HERE / "src/experiments/heterogeneous_architecture/fairness.py",
                 HERE / "src/configuration/configurationA/synthetic_initiator_base.cc",
                 HERE / "src/configuration/interconnect/ChipletLink.py",
                 HERE / "src/configuration/interconnect/chiplet_link.hh",
@@ -60,8 +66,62 @@ INTERCONNECT_INT_METRICS = {
     "retry_requests_sent", "peak_req_queue_occupancy", "peak_resp_queue_occupancy",
 }
 MEMORY_TARGETS = ("simple", "ddr3", "ddr4", "ddr5", "hbm2")
+WORKLOAD_SIZES = ("default", "small", "medium", "large")
 LATENCY_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:ps|ns|us|ms|s)$")
 BANDWIDTH_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:[KMGT]i?B|[KMGT]?b)/s$")
+INITIATOR_ID_RE = re.compile(r"^[a-zA-Z0-9_]+$")
+INITIATOR_POSITIVE_INT_FIELDS = ("max_outstanding", "num_blocks")
+INITIATOR_NONNEG_INT_FIELDS = ("payload_seed",)
+INITIATOR_LATENCY_FIELDS = (
+    "request_spacing",
+    "compute_delay",
+    "idle_gap",
+    "start_offset",
+)
+INITIATOR_SWEEP_FIELDS = (
+    *INITIATOR_POSITIVE_INT_FIELDS,
+    *INITIATOR_NONNEG_INT_FIELDS,
+    *INITIATOR_LATENCY_FIELDS,
+)
+INITIATOR_SWEEP_RE = re.compile(
+    r"^initiators\.([a-zA-Z0-9_]+)\.("
+    + "|".join(INITIATOR_SWEEP_FIELDS)
+    + r")$"
+)
+INITIATOR_NOMINAL_DEFAULTS = {
+    "dsp": {
+        "max_outstanding": 1,
+        "request_spacing": "1ns",
+        "compute_delay": "100ns",
+        "idle_gap": "1us",
+        "start_offset": "0ns",
+        "payload_seed": 0xD5,
+    },
+    "npu": {
+        "max_outstanding": 8,
+        "request_spacing": "2ns",
+        "compute_delay": "0ns",
+        "idle_gap": "0ns",
+        "start_offset": "0ns",
+        "payload_seed": 0x4E,
+    },
+    "mcu": {
+        "max_outstanding": 1,
+        "request_spacing": "250ns",
+        "compute_delay": "0ns",
+        "idle_gap": "2us",
+        "start_offset": "0ns",
+        "payload_seed": 0x4D,
+    },
+}
+GENERIC_INITIATOR_DEFAULTS = {
+    "max_outstanding": 8,
+    "request_spacing": "1ns",
+    "compute_delay": "0ns",
+    "idle_gap": "0ns",
+    "start_offset": "0ns",
+    "payload_seed": 0,
+}
 SWEEP_PARAMETERS = {
     "interconnect.width",
     "initiators.npu.max_outstanding",
@@ -70,6 +130,7 @@ SWEEP_PARAMETERS = {
     "interconnect.req_queue_size",
     "interconnect.resp_queue_size",
     "memory",
+    "workload.size",
 }
 CHIPLET_SWEEP_PARAMETERS = {
     "interconnect.link_delay",
@@ -77,6 +138,14 @@ CHIPLET_SWEEP_PARAMETERS = {
     "interconnect.req_queue_size",
     "interconnect.resp_queue_size",
 }
+
+
+def is_valid_sweep_parameter(param):
+    if not isinstance(param, str):
+        return False
+    if param in SWEEP_PARAMETERS:
+        return True
+    return INITIATOR_SWEEP_RE.match(param) is not None
 
 
 def load(path):
@@ -263,7 +332,7 @@ def run_one(manifest, gem5, out, timeout, *, identity=None):
     config = resolved_inputs(manifest)
     cid = config_id(config)
     manifest_path = out / "input_manifest.json"
-    manifest_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
+    manifest_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     cmd = [str(pathlib.Path(gem5).resolve()), f"--outdir={out.resolve()}", str(SIM),
            f"--config={manifest_path.resolve()}", f"--summary={out.resolve() / 'dsp_summary.json'}",
            f"--metrics-json={out.resolve() / 'memory_metrics.json'}",
@@ -282,14 +351,14 @@ def run_one(manifest, gem5, out, timeout, *, identity=None):
             output = output.decode(errors="replace")
         output += f"\nWall timeout after {timeout} seconds\n"
     elapsed = time.monotonic() - start
-    (out / "run.log").write_text(output)
+    (out / "run.log").write_text(output, encoding="utf-8")
     gem5_path = pathlib.Path(gem5).resolve()
     provenance = {"schema_version": SCHEMA, "run_id": out.name, "configuration_id": cid,
                   "command": cmd, "cwd": str(HERE), "wall_seconds": elapsed,
                   "wall_timeout": timed_out, "exit_code": code,
                   **identity, "gem5_binary": str(gem5_path),
                   "host": platform.platform(), "python": sys.version}
-    (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+    (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
     summaries = {}
     for role in ("dsp", "npu", "mcu"):
         p = out / f"{role}_summary.json"
@@ -327,6 +396,7 @@ def run_one(manifest, gem5, out, timeout, *, identity=None):
     memory_metrics_path=out/"memory_metrics.json"
     memory_systems=finite_json(load(memory_metrics_path).get("memory_systems",{})) if memory_metrics_path.exists() else {}
     interconnect_metrics = extract_interconnect_metrics(out)
+    fairness = finite_json(compute_fairness_metrics(summaries, ticks_per_second))
     result = {"schema_version": SCHEMA, "run_id": out.name, "configuration_id": cid,
               "configuration": config, "architecture": config["architecture"],
               "workload_id": config.get("workload", {}).get("type", "synthetic"),
@@ -340,6 +410,7 @@ def run_one(manifest, gem5, out, timeout, *, identity=None):
               "simulation_passed": complete, "regression_status": "not_baselined",
               "initiators": summaries, "memory_systems": memory_systems,
               "interconnect_metrics": interconnect_metrics,
+              "fairness": fairness,
               "aggregate": {"requests": agg["requests"], "payload": agg["payload"],
               "completion_ticks": ticks, "tick_frequency_hz": ticks_per_second,
               "duration_seconds": ticks / ticks_per_second if ticks and ticks_per_second else None,
@@ -349,7 +420,7 @@ def run_one(manifest, gem5, out, timeout, *, identity=None):
               "measurement_window": "existing workload window: first accepted work read through final work write response; excludes initialization and verification"},
               "units": {"payload": "bytes", "throughput_GBps": "decimal GB/s", "latency": "ticks"},
               "metrics_missing": {"generated_request_count": "generator does not expose an independent generated count"}}
-    (out / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    (out / "results.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return result
 
 
@@ -439,10 +510,25 @@ def compare(reference, actual):
 
 
 def nominal_sweep_value(base, parameter):
+    if not is_valid_sweep_parameter(parameter):
+        raise ValueError(f"unsupported sweep parameter: {parameter}")
     if parameter == "memory":
         return base["memory"]
-    if parameter == "initiators.npu.max_outstanding":
-        return base["initiators"].get("npu", {}).get("max_outstanding", 8)
+    if parameter == "workload.size":
+        workload = base.get("workload", {})
+        if isinstance(workload, dict):
+            return workload.get("size", "default")
+        return "default"
+    match = INITIATOR_SWEEP_RE.match(parameter)
+    if match:
+        init_id, field = match.group(1), match.group(2)
+        init_cfg = base.get("initiators", {}).get(init_id, {})
+        if isinstance(init_cfg, dict) and field in init_cfg:
+            return init_cfg[field]
+        if field == "num_blocks":
+            return base.get("num_blocks", 20)
+        defaults = INITIATOR_NOMINAL_DEFAULTS.get(init_id, GENERIC_INITIATOR_DEFAULTS)
+        return defaults[field]
     if parameter.startswith("interconnect."):
         field = parameter.split(".", 1)[1]
         return base["interconnect"][field]
@@ -450,8 +536,22 @@ def nominal_sweep_value(base, parameter):
 
 
 def validate_sweep_value(parameter, value):
-    if parameter in ("interconnect.width", "initiators.npu.max_outstanding",
-                     "interconnect.req_queue_size", "interconnect.resp_queue_size"):
+    if not is_valid_sweep_parameter(parameter):
+        raise ValueError(f"unsupported sweep parameter: {parameter}")
+    match = INITIATOR_SWEEP_RE.match(parameter)
+    if match:
+        field = match.group(2)
+        if field in INITIATOR_POSITIVE_INT_FIELDS:
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{parameter} values must be positive integers")
+        elif field in INITIATOR_NONNEG_INT_FIELDS:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{parameter} values must be non-negative integers")
+        elif field in INITIATOR_LATENCY_FIELDS:
+            if not isinstance(value, str) or not LATENCY_RE.match(value.strip()):
+                raise ValueError(f"{parameter} values must be latency strings like '5ns'")
+        return
+    if parameter in ("interconnect.width", "interconnect.req_queue_size", "interconnect.resp_queue_size"):
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{parameter} values must be positive integers")
     elif parameter == "interconnect.link_delay":
@@ -463,40 +563,89 @@ def validate_sweep_value(parameter, value):
     elif parameter == "memory":
         if not isinstance(value, str) or value not in MEMORY_TARGETS:
             raise ValueError(f"memory values must be one of {', '.join(MEMORY_TARGETS)}")
+    elif parameter == "workload.size":
+        if not isinstance(value, str) or value not in WORKLOAD_SIZES:
+            raise ValueError(f"workload.size values must be one of {', '.join(WORKLOAD_SIZES)}")
     else:
         raise ValueError(f"unsupported sweep parameter: {parameter}")
 
 
 def set_dotted(obj, key, value):
+    if not isinstance(key, str) or not key:
+        raise ValueError(f"unsupported sweep parameter: {key}")
     parts = key.split(".")
-    cur = obj
-    for part in parts[:-1]:
-        if part not in cur and part == "interconnect":
-            cur[part] = {"width": 16, "frontend_latency": 1, "forward_latency": 1, "response_latency": 1}
-        if part not in cur and part == "initiators":
-            cur[part] = {}
-        if part == "npu" and cur is not None and isinstance(cur, dict):
-            cur.setdefault(part, {})
-        if part not in cur or not isinstance(cur[part], dict):
+    if len(parts) == 1:
+        if key not in obj:
             raise ValueError(f"unsupported sweep parameter: {key}")
-        cur = cur[part]
-    if parts[-1] not in cur:
-        if key == "initiators.npu.max_outstanding":
-            cur[parts[-1]] = 8
-        else:
+        obj[key] = value
+        return
+    if len(parts) == 2 and parts[0] == "initiators" and INITIATOR_ID_RE.match(parts[1]):
+        if not isinstance(value, dict):
+            raise ValueError(f"{key} override must be a JSON object")
+        initiators = obj.setdefault("initiators", {})
+        if not isinstance(initiators, dict):
             raise ValueError(f"unsupported sweep parameter: {key}")
-    cur[parts[-1]] = value
+        initiators[parts[1]] = value
+        return
+    match = INITIATOR_SWEEP_RE.match(key)
+    if match:
+        init_id, field = match.group(1), match.group(2)
+        initiators = obj.setdefault("initiators", {})
+        if not isinstance(initiators, dict):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        init_cfg = initiators.setdefault(init_id, {})
+        if not isinstance(init_cfg, dict):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        init_cfg[field] = value
+        return
+    if key == "workload.size":
+        workload = obj.get("workload")
+        if isinstance(workload, str):
+            workload = {"type": workload}
+            obj["workload"] = workload
+        elif workload is None:
+            workload = {"type": "synthetic"}
+            obj["workload"] = workload
+        elif not isinstance(workload, dict):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        workload["size"] = value
+        return
+    if len(parts) == 2 and parts[0] == "interconnect":
+        interconnect = obj.setdefault(
+            "interconnect",
+            {"width": 16, "frontend_latency": 1, "forward_latency": 1, "response_latency": 1},
+        )
+        if not isinstance(interconnect, dict):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        if key not in SWEEP_PARAMETERS and parts[1] not in interconnect:
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        interconnect[parts[1]] = value
+        return
+    raise ValueError(f"unsupported sweep parameter: {key}")
 
 
 def plan_grid(path):
     suite = load(path)
     base = resolved_inputs(load(path.parent / suite["manifest"]))
     for key, value in suite["overrides"].items():
+        if is_valid_sweep_parameter(key):
+            validate_sweep_value(key, value)
         set_dotted(base, key, value)
 
     axes = suite["axes"]
     if not axes or any(not isinstance(values, list) or not values for values in axes.values()):
         raise ValueError("grid axes must have nonempty value lists")
+    for key, values in axes.items():
+        if key == "workload":
+            if any(not isinstance(v, dict) or "type" not in v for v in values):
+                raise ValueError("workload axis values must be JSON objects containing 'type'")
+            continue
+        if not is_valid_sweep_parameter(key):
+            raise ValueError(f"unsupported sweep parameter: {key}")
+        if key in CHIPLET_SWEEP_PARAMETERS and base["architecture"] != "chiplet_naive":
+            raise ValueError(f"{key} sweep requires architecture='chiplet_naive'")
+        for value in values:
+            validate_sweep_value(key, value)
     points = {}
     for combination in itertools.product(*axes.values()):
         candidate = json.loads(canonical(base))
@@ -591,8 +740,8 @@ def main():
     if args.action == "sweep":
         base = resolved_inputs(load(args.manifest)); values = json.loads(args.values)
         if not isinstance(values, list) or not values: raise ValueError("--values must be a nonempty JSON list")
-        if args.parameter not in SWEEP_PARAMETERS:
-            raise ValueError(f"supported sweep parameters are: {', '.join(sorted(SWEEP_PARAMETERS))}")
+        if not is_valid_sweep_parameter(args.parameter):
+            raise ValueError(f"unsupported sweep parameter: {args.parameter}")
         if args.parameter in CHIPLET_SWEEP_PARAMETERS and base["architecture"] != "chiplet_naive":
             raise ValueError(f"{args.parameter} sweep requires architecture='chiplet_naive'")
         nominal = nominal_sweep_value(base, args.parameter)

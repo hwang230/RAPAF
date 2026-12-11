@@ -1,0 +1,15 @@
+{
+  "manifest": "chiplet-naive-setting.json",
+  "overrides": {
+    "memory": "ddr4",
+    "num_blocks": 8,
+    "interconnect.link_delay": "5ns",
+    "interconnect.link_bandwidth": "16GiB/s",
+    "interconnect.req_queue_size": 4,
+    "interconnect.resp_queue_size": 4
+  },
+  "axes": {
+    "initiators.npu.max_outstanding": [4, 16, 32, 64],
+    "initiators.dsp.idle_gap": ["250ns", "1us", "4us"]
+  }
+}
