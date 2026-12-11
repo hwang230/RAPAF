@@ -87,9 +87,33 @@ At `idle_gap=250ns`:
 - 3-chiplet star on DDR4 with four initiators: 24,192 of 24,192 requests completed and verified, 1,719 request stalls and 1,428 response stalls aggregated over both links, 7.97 GB/s aggregate.
 - `config_a` preset run reproduced `configuration_id` `069b0e1cbde2a592`.
 
-## 6. Open items
+## 6. Combined four-module run
+
+Setup (`experiments/cases/combined-modular-framework-study.json`): 3-chiplet star on DDR4 (`compute_npu_die` and `compute_rt_die` connected to `mem_hub_die`, `link_delay=5ns`, `link_bandwidth=16GiB/s`, `req_queue_size=resp_queue_size=4`). `npu_0` runs `gemm` `small` (`max_outstanding=64`, `min_outstanding=4`, `start_offset=0ns`), while `dsp_0` and `mcu_0` use `start_offset=20us` so their bursts overlap the NPU work phase. QoS contracts: `mcu_0` (`class:control`) p95 read latency `<= 450 ns` (hard), `dsp_0` (`class:realtime`) p95 read latency `<= 300 ns` (soft), `npu_0` (`class:bandwidth`) bandwidth `>= 4.0 GB/s` (best effort).
+
+| Metric | `none` (`601d76222bb415c3`) | `aimd` (`54bd404778375bfc`) | Change |
+|---|---:|---:|---:|
+| Aggregate throughput (GB/s) | 5.4837 | 4.5109 | -17.7% |
+| NPU throughput (GB/s) | 8.5195 | 3.7616 | -55.8% |
+| MCU p95 read latency (ns) | 270 | 194 | -28.1% |
+| DSP p95 read latency (ns) | 80 | 80 | 0.0% |
+| `retry_requests_sent` | 2,368 | 542 | -77.1% |
+| Jain's bandwidth index | 0.4069 | 0.4942 | +21.5% |
+| Read latency spread ratio | 3.328 | 1.2063 | -63.8% |
+| p95 read latency spread ratio | 6.3125 | 2.5125 | -60.2% |
+| `qos_passed` | true | true (best-effort missed) | — |
+
+In the `aimd` run, the controller logged 69 updates, 10 throttle events, and 6 unthrottle events, reaching a minimum effective limit of 4 and a mean effective limit of 4.74. Both hard and soft QoS contracts passed in both runs, while `aimd` missed the 4.0 GB/s best-effort NPU bandwidth target (3.7616 GB/s).
+
+- This is the first study where DSP and MCU traffic overlaps the NPU work phase, so it is the first measurement of the tail-latency effect: MCU p95 read latency drops 28.1% (270 ns to 194 ns), while DSP p95 stays at 80 ns.
+- Because the mean effective limit (4.74) sits near the floor (4), the AIMD controller behaved close to a static cap of 4.
+- There is no fixed-OT control (such as `max_outstanding=4` with `adapt_mode="none"`) in this study, so the tail-latency and stall benefit cannot yet be separated from simply capping the NPU at 4.
+
+Integration acceptance checks also passed across the combined tree: `run_acceptance.py` passed, baseline parity matched 149/149 (`mixed-simple`) and 163/163 (`mixed-ddr4`) metrics, and 79/79 unit tests passed.
+
+## 7. Open items
 
 1. Redesign the adaptive study so DSP/MCU traffic overlaps the NPU work phase, then rerun.
 2. Add a demand-normalized fairness metric alongside Jain's index.
 3. Rerun the QoS study at queue depth 16/16 to remove the queue-depth caveat when comparing with Suite B.
-4. Report combined four-module results after the integration run completes.
+4. Add a fixed-OT control (e.g., `max_outstanding=4` with `adapt_mode="none"`) to the overlapping combined study to separate adaptive controller behavior from a static concurrency cap.

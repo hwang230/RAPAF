@@ -24,3 +24,9 @@
 Generated via `src/experiments/excalidraw_graphs.py spec` from real `gem5.opt` (sha256 `477efadc96062b3a4617565fdd9c3f4e70648182a9118e7156ce432117b4fe50`) runs in `/tmp/rapaf-val-adaptive-grid`, `/tmp/rapaf-val-adaptive-signals`, `/tmp/rapaf-val-adaptive-simple`, and `/tmp/rapaf-val-adaptive-ddr4`.
 Includes NPU throughput, chiplet link request-queue stalls, AIMD/Hysteresis controller activity, feedback-signal comparisons (`sweep.csv`, `signals.csv`), and bit-for-bit reference parity (`parity.csv`).
 Caveat: DSP and MCU `p95_read` latencies were identical across all grid policies because both latency-sensitive initiators finished while the NPU was still in its initialization phase; therefore, adaptive tail-latency benefit is NOT shown by this study—only NPU throughput and link-stall effects are demonstrated.
+
+## Combined Four-Module Study (`combined/`)
+
+2/2 real `gem5.opt` runs from `experiments/cases/combined-modular-framework-study.json` (3-chiplet star on DDR4, `npu_0` `gemm` `small`, `dsp_0` and `mcu_0` with `start_offset=20us`, sweeping `npu_0` `adapt_mode` over `none` vs `aimd`).
+- **Key measurements:** `aimd` cuts `mcu_0` p95 read latency by 28.1% (`270 ns -> 194 ns`), reduces `retry_requests_sent` by 77.1% (`2368 -> 542`), and improves Jain's bandwidth index (`0.4069 -> 0.4942`) and read latency spread (`3.328 -> 1.2063`), while reducing `npu_0` throughput by 55.8% (`8.52 -> 3.76 GB/s`, missing the 4.0 GB/s best-effort target; mean effective OT `4.74`).
+- **Files:** `combined-none-vs-aimd.{excalidraw,png}`, `combined-fairness-and-stalls.{excalidraw,png}`, and `sweep.csv`.
