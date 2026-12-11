@@ -1,0 +1,4 @@
+npu_max_outstanding,configuration_id,npu_bandwidth_GBps,dsp_p95_read_ns,mcu_p95_read_ns,qos_passed,hard_failed,soft_failed,mcu_control_p95_hard_status,dsp_realtime_p95_soft_status,npu_gemm_bandwidth_target_status,mcu_control_p95_hard_margin_ns,dsp_realtime_p95_soft_margin_ns,npu_gemm_bandwidth_target_margin_GBps
+8,e0d21c01d0aa6f2e,5.960528,124.0,264.0,True,False,False,passed,passed,best_effort_missed,86.00,96.00,-1.539472
+32,b297559f7dc83238,8.305684,214.0,270.0,True,False,False,passed,passed,passed,80.00,6.00,0.805684
+128,0abe31884c411735,8.818381,207.0,427.0,False,True,False,hard_failed,passed,passed,-77.00,13.00,1.318381
