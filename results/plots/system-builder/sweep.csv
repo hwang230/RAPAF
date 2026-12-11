@@ -1,0 +1,11 @@
+run,architecture,memory,initiator,chiplet,hops,traffic_style,bandwidth_GBps,mean_read_ns,p50_read_ns,p95_read_ns,accepted,completed,verification_passed
+star,chiplet_custom,ddr4,npu_0,compute_npu_die,1,convolution,3.551642,118.379,106.000,189.000,7664,7664,1
+star,chiplet_custom,ddr4,npu_1,compute_npu_die,1,gemm,5.400410,87.989,80.000,131.000,16384,16384,1
+star,chiplet_custom,ddr4,dsp_0,compute_rt_die,1,dsp_block,0.456277,124.406,126.000,145.000,128,128,1
+star,chiplet_custom,ddr4,mcu_0,compute_rt_die,1,mcu_control,0.035281,172.250,122.000,328.000,16,16,1
+chain,chiplet_custom,hbm2,mcu_near,mem_die,0,mcu_control,0.031760,76.125,55.000,193.000,32,32,1
+chain,chiplet_custom,hbm2,npu_mid,die_mid,1,npu_stream,5.477767,127.429,126.000,159.000,512,512,1
+chain,chiplet_custom,hbm2,dsp_far,die_far,2,dsp_block,0.375057,132.406,128.000,143.000,256,256,1
+preset,crossbar,simple,dsp,xbar,0,dsp_block,0.882759,33.000,33.000,33.000,64,64,1
+preset,crossbar,simple,npu,xbar,0,npu_stream,10.014670,33.000,33.000,33.000,128,128,1
+preset,crossbar,simple,mcu,xbar,0,mcu_control,0.049805,33.000,33.000,33.000,8,8,1
