@@ -12,3 +12,9 @@
 - **3-chiplet star (DDR4)**: `npu_0`, `npu_1`, `dsp_0`, `mcu_0` — **24,192 / 24,192** requests verified (`7.97 GB/s` aggregate, `48,384` link packets).
 - **2-hop HBM2 chain**: `mcu_near` (0 hops, `76.1 ns` mean), `npu_mid` (1 hop, `127.4 ns`), `dsp_far` (2 hops, `132.4 ns`, **+56.3 ns** over `mcu_near`, `800 / 800` verified).
 - **`config_a` preset parity (`xbar` + `simple`)**: `200 / 200` requests verified (`2.44 GB/s` aggregate); initiator and link tables recorded in `sweep.csv` and `link-metrics.csv`.
+
+## Module 3: Evaluation Harness (`eval-harness/`)
+
+12/12 grid + 2/2 seed runs passed: `chiplet_naive` DDR4 (`synthetic`, `num_blocks=8`, `link_delay=5ns`, `16GiB/s`, `q=4/4`) sweeping NPU `max_outstanding` (`4, 16, 32, 64`) × DSP `idle_gap` (`250ns, 1us, 4us`) from `/tmp/rapaf-val-harness-grid`, plus 2-seed payload sweep (`npu.payload_seed` in `{78, 99}`) from `/tmp/rapaf-val-harness-seeds`.
+- **Simulator provenance**: `gem5.opt` (`Garnet_standalone`) SHA-256 `477efadc96062b3a4617565fdd9c3f4e70648182a9118e7156ce432117b4fe50`.
+- **Key trends (`idle_gap=250ns`)**: Jain's bandwidth fairness index falls `0.46 -> 0.39` and NPU bandwidth share rises `0.83 -> 0.92` by `OT=32` then plateaus; mean read latency spread ratio widens monotonically `1.07 -> 4.27` by `OT=64` (p95 spread `1.45 -> 7.24`).
