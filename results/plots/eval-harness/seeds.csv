@@ -1,0 +1,3 @@
+configuration_id,npu_payload_seed,seed_map,simulation_passed,exit_status,native_verification_dsp,native_verification_npu,native_verification_mcu,native_verification_all_passed,throughput_GBps,jains_bandwidth_index
+069b0e1cbde2a592,78,"{""dsp"": 213, ""mcu"": 77, ""npu"": 78}",True,0,1,1,1,True,2.4404669260700387,0.3952230479975365
+daeff86a73eaaf18,99,"{""dsp"": 213, ""mcu"": 77, ""npu"": 99}",True,0,1,1,1,True,2.4404669260700387,0.3952230479975365
