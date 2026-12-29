@@ -1,0 +1,117 @@
+{
+  "architecture": "chiplet_custom",
+  "configuration": "custom",
+  "connection": "chiplet_custom",
+  "memory": "ddr4",
+  "mem_size": "64MiB",
+  "sys_clock": "1GHz",
+  "cache_line_size": 64,
+  "timeout": "50ms",
+  "num_blocks": 4,
+  "system": {
+    "name": "unified_scheduler_3die_slm",
+    "description": "3-chiplet star system using the unified ScheduleInitiatorAdapter across all initiators: Qwen2.5-0.5B SLM + conv->gemm pipeline on compute_ai_die, DSP+MCU on compute_rt_die, converging on mem_hub_die.",
+    "chiplets": {
+      "compute_ai_die": {
+        "width": 16,
+        "frontend_latency": 1,
+        "forward_latency": 1,
+        "response_latency": 1
+      },
+      "compute_rt_die": {
+        "width": 16,
+        "frontend_latency": 1,
+        "forward_latency": 1,
+        "response_latency": 1
+      },
+      "mem_hub_die": {
+        "width": 16,
+        "frontend_latency": 1,
+        "forward_latency": 1,
+        "response_latency": 1
+      }
+    },
+    "memory_chiplet": "mem_hub_die",
+    "links": [
+      {
+        "name": "link_ai_hub",
+        "src": "compute_ai_die",
+        "dst": "mem_hub_die",
+        "link_delay": "5ns",
+        "link_bandwidth": "16GiB/s",
+        "req_queue_size": 16,
+        "resp_queue_size": 16,
+        "flow_control": "none"
+      },
+      {
+        "name": "link_rt_hub",
+        "src": "compute_rt_die",
+        "dst": "mem_hub_die",
+        "link_delay": "5ns",
+        "link_bandwidth": "16GiB/s",
+        "req_queue_size": 16,
+        "resp_queue_size": 16,
+        "flow_control": "none"
+      }
+    ],
+    "initiators": {
+      "slm_npu": {
+        "role": "scheduler",
+        "chiplet": "compute_ai_die",
+        "traffic_class": "bandwidth",
+        "window_bytes": "16MiB",
+        "max_outstanding": 16,
+        "verify_mode": "sampled",
+        "workload": {
+          "type": "ai_inference",
+          "model": "qwen2.5-0.5b",
+          "phase": "prefill_decode",
+          "precision": "int4",
+          "prompt_len": 64,
+          "decode_tokens": 4,
+          "num_layers": 1,
+          "scale_factor": 0.05
+        },
+        "auto_address": true
+      },
+      "pipe_npu": {
+        "role": "scheduler",
+        "chiplet": "compute_ai_die",
+        "traffic_class": "bandwidth",
+        "window_bytes": "8MiB",
+        "max_outstanding": 8,
+        "verify_mode": "sampled",
+        "workload": {
+          "type": "pipeline",
+          "stages": [
+            {"type": "ai_kernel", "kernel": "convolution", "num_blocks": 2, "stage_gap": "50ns"},
+            {"type": "ai_kernel", "kernel": "gemm", "num_blocks": 2}
+          ]
+        },
+        "auto_address": true
+      },
+      "dsp_0": {
+        "role": "scheduler",
+        "profile_role": "dsp",
+        "chiplet": "compute_rt_die",
+        "traffic_class": "latency_sensitive",
+        "window_bytes": "4MiB",
+        "num_blocks": 4,
+        "verify_mode": "sampled",
+        "workload": {"type": "synthetic"},
+        "auto_address": true
+      },
+      "mcu_0": {
+        "role": "scheduler",
+        "profile_role": "mcu",
+        "chiplet": "compute_rt_die",
+        "traffic_class": "control",
+        "window_bytes": "4MiB",
+        "num_blocks": 4,
+        "verify_mode": "sampled",
+        "workload": {"type": "synthetic"},
+        "auto_address": true
+      }
+    }
+  }
+}

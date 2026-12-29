@@ -54,7 +54,7 @@ def _collect_all_ranges(normalized_spec, cache_line_size=64, memory_type="simple
 class SystemBuilderImportAndTopologyTests(unittest.TestCase):
     def test_pure_python_import_does_not_load_m5(self):
         self.assertNotIn("m5", sys.modules)
-        self.assertEqual(set(registered_component_kinds()), {"dsp", "npu", "mcu"})
+        self.assertEqual(set(registered_component_kinds()), {"dsp", "npu", "mcu", "scheduler"})
 
     def test_single_die_monolithic_xbar_defaults_memory_chiplet(self):
         manifest = {

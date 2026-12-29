@@ -1,0 +1,36 @@
+{
+  "architecture": "crossbar",
+  "configuration": "config_a",
+  "connection": "xbar",
+  "memory": "ddr4",
+  "mem_size": "64MiB",
+  "sys_clock": "1GHz",
+  "cache_line_size": 64,
+  "timeout": "50ms",
+  "num_blocks": 20,
+  "workload": {
+    "type": "ai_inference",
+    "model": "qwen2.5-0.5b",
+    "phase": "prefill_decode",
+    "precision": "int4",
+    "prompt_len": 128,
+    "decode_tokens": 8,
+    "num_layers": 2,
+    "scale_factor": 0.1,
+    "verify_mode": "sampled"
+  },
+  "initiators": {
+    "dsp": {},
+    "npu": {
+      "max_outstanding": 16,
+      "request_spacing": "1ns"
+    },
+    "mcu": {}
+  },
+  "interconnect": {
+    "width": 16,
+    "frontend_latency": 1,
+    "forward_latency": 1,
+    "response_latency": 1
+  }
+}

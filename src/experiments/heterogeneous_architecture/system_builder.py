@@ -11,6 +11,13 @@ from math import gcd
 import os
 import re
 
+from scheduler import (
+    compute_initiator_windows,
+    parse_latency_to_ns,
+    resolve_schedule,
+    write_schedule_tsv,
+)
+from slm_workloads import SLM_VERIFY_MODES
 from workloads import (
     KERNELS,
     PRESET_SIZES,
@@ -319,14 +326,16 @@ def _normalize_workload_dict(raw_workload, context_label):
         raw_workload = {"type": raw_workload}
     if not isinstance(raw_workload, dict):
         raise ValueError(f"{context_label}: workload must be a string or object")
+    wtype = raw_workload.get("type", "synthetic")
+    if wtype not in WORKLOADS:
+        raise ValueError(f"{context_label}: unknown workload type {wtype!r}")
+    if wtype in ("ai_inference", "pipeline", "custom_op"):
+        return dict(raw_workload)
     unknown = set(raw_workload) - {"type", "kernel", "size", "preset"}
     if unknown:
         raise ValueError(
             f"{context_label}: unknown workload fields: {', '.join(sorted(unknown))}"
         )
-    wtype = raw_workload.get("type", "synthetic")
-    if wtype not in WORKLOADS:
-        raise ValueError(f"{context_label}: unknown workload type {wtype!r}")
     kernel = raw_workload.get("kernel")
     size = raw_workload.get("size", raw_workload.get("preset"))
     if ("size" in raw_workload and "preset" in raw_workload
@@ -808,9 +817,258 @@ def get_initiator_adapter(kind):
     )
 
 
+class ScheduleInitiatorAdapter(ComponentAdapter):
+    """Unified schedule-driven initiator adapter for any workload on any chiplet."""
+
+    kind = "scheduler"
+    participates_in_run_coordinator = True
+
+    _ALLOWED_KEYS = frozenset({
+        "auto_address",
+        "base_addr",
+        "chiplet",
+        "kind",
+        "max_outstanding",
+        "num_blocks",
+        "payload_seed",
+        "profile_role",
+        "request_size",
+        "request_spacing",
+        "role",
+        "traffic_class",
+        "verify_mode",
+        "window_bytes",
+        "workload",
+        "weight_base",
+        "weight_window_size",
+        "act_base",
+        "act_window_size",
+        "kv_base",
+        "kv_window_size",
+        "output_base",
+        "output_window_size",
+        "schedule_summary",
+    })
+
+    def validate(
+        self,
+        spec,
+        *,
+        instance_id="",
+        default_workload=None,
+        default_num_blocks=20,
+        cache_line_size=64,
+        memory_type="simple",
+    ):
+        label = f"initiator {instance_id!r}" if instance_id else "scheduler initiator"
+        role = _extract_component_kind(instance_id or self.kind, spec)
+        if role != self.kind:
+            raise ValueError(f"{label}: adapter kind mismatch ({role!r} != {self.kind!r})")
+        unknown = set(spec) - self._ALLOWED_KEYS
+        if unknown:
+            raise ValueError(
+                f"{label}: unknown scheduler initiator fields: {', '.join(sorted(unknown))}"
+            )
+        chiplet = spec.get("chiplet", "die0")
+        _require_identifier(f"{label} chiplet", chiplet)
+        profile_role = spec.get("profile_role", "npu")
+        if profile_role not in ROLES:
+            raise ValueError(f"{label}: profile_role must be one of {ROLES}, got {profile_role!r}")
+
+        workload = _normalize_workload_dict(
+            spec["workload"] if "workload" in spec else default_workload,
+            label,
+        )
+        blocks = int(spec.get("num_blocks", default_num_blocks))
+        if blocks <= 0:
+            raise ValueError(f"{label}: num_blocks must be positive")
+        verify_mode = spec.get("verify_mode", workload.get("verify_mode", "sampled"))
+        if verify_mode not in SLM_VERIFY_MODES:
+            raise ValueError(
+                f"{label}: verify_mode must be one of {', '.join(SLM_VERIFY_MODES)}"
+            )
+        # Validate schedule upfront in pure Python.
+        schedule = resolve_schedule(workload, role=profile_role, num_blocks=blocks)
+        request_size = int(spec.get("request_size", schedule["ops"][0]["request_size"]))
+        if request_size <= 0 or request_size > cache_line_size or cache_line_size % request_size:
+            raise ValueError(f"{label}: request_size must be a positive divisor of cache_line_size")
+        for op in schedule["ops"]:
+            if op["request_size"] > cache_line_size or cache_line_size % op["request_size"]:
+                raise ValueError(f"{label}: op {op['op_id']} request_size invalid for cache_line_size")
+            if memory_type == "hbm2" and op["request_size"] > HBM2_INTERLEAVE_BYTES:
+                raise ValueError(
+                    f"{label}: HBM2 requests must fit within a single {HBM2_INTERLEAVE_BYTES}-byte stripe"
+                )
+
+        window_bytes = parse_memory_size_bytes(spec.get("window_bytes", "4MiB"))
+        has_explicit_windows = all(
+            k in spec for k in ("weight_base", "act_base", "kv_base", "output_base")
+        )
+        auto_address = spec.get("auto_address", not has_explicit_windows)
+        if not isinstance(auto_address, bool):
+            raise ValueError(f"{label}: auto_address must be a boolean")
+
+        normalized = {
+            "role": self.kind,
+            "profile_role": profile_role,
+            "chiplet": chiplet,
+            "workload": workload,
+            "num_blocks": blocks,
+            "request_size": request_size,
+            "window_bytes": window_bytes,
+            "verify_mode": verify_mode,
+            "payload_seed": int(spec.get("payload_seed", 0x51)),
+            "auto_address": auto_address,
+            "schedule_summary": dict(schedule["summary"]),
+        }
+        if "max_outstanding" in spec:
+            mo = int(spec["max_outstanding"])
+            if mo <= 0:
+                raise ValueError(f"{label}: max_outstanding must be positive")
+            normalized["max_outstanding"] = mo
+        if "request_spacing" in spec:
+            rs = spec["request_spacing"]
+            parse_latency_to_ns(rs, allow_zero=False)
+            normalized["request_spacing"] = rs
+        if "traffic_class" in spec and spec["traffic_class"] is not None:
+            normalized["traffic_class"] = str(spec["traffic_class"]).strip()
+        if "base_addr" in spec:
+            normalized["base_addr"] = int(spec["base_addr"])
+        for wk in (
+            "weight_base", "weight_window_size", "act_base", "act_window_size",
+            "kv_base", "kv_window_size", "output_base", "output_window_size",
+        ):
+            if wk in spec:
+                normalized[wk] = int(spec[wk])
+        return normalized
+
+    def allocate_addresses(
+        self,
+        spec,
+        cursor,
+        occupied,
+        *,
+        instance_id="",
+        cache_line_size=64,
+        memory_type="simple",
+    ):
+        updated = dict(spec)
+        if not updated.get("auto_address", False) and all(
+            k in updated for k in ("weight_base", "act_base", "kv_base", "output_base")
+        ):
+            return updated, cursor
+        align = _lcm(DEFAULT_PAGE_ALIGN, cache_line_size)
+        if memory_type == "hbm2":
+            align = _lcm(align, HBM2_INTERLEAVE_BYTES)
+        span = int(updated["window_bytes"])
+        start_hint = updated.get("base_addr", max(cursor, 0x100000))
+        base = _next_free_aligned(start_hint, span, align, occupied)
+        windows = compute_initiator_windows(
+            base, span, cache_line_size=cache_line_size, window_align=align
+        )
+        updated.update(
+            weight_base=windows["weight_base"],
+            weight_window_size=windows["weight_window_size"],
+            act_base=windows["act_base"],
+            act_window_size=windows["act_window_size"],
+            kv_base=windows["kv_base"],
+            kv_window_size=windows["kv_window_size"],
+            output_base=windows["output_base"],
+            output_window_size=windows["output_window_size"],
+        )
+        return updated, windows["required_memory_bytes"]
+
+    def address_footprint(
+        self,
+        spec,
+        *,
+        instance_id="",
+        cache_line_size=64,
+        memory_type="simple",
+    ):
+        return [
+            (spec["weight_base"], spec["weight_base"] + spec["weight_window_size"], "weight_window"),
+            (spec["act_base"], spec["act_base"] + spec["act_window_size"], "act_window"),
+            (spec["kv_base"], spec["kv_base"] + spec["kv_window_size"], "kv_window"),
+            (spec["output_base"], spec["output_base"] + spec["output_window_size"], "output_window"),
+        ]
+
+    def instantiate(
+        self,
+        system,
+        instance_id,
+        spec,
+        *,
+        coordinator=None,
+        cache_line_size=64,
+        timeout="10ms",
+        summary_dir=".",
+        summary_path=None,
+        memory_name="simple",
+        connection_name="custom",
+        memory_settings="",
+        crossbar_settings="none",
+    ):
+        from m5.objects import SlmInitiator
+
+        schedule = resolve_schedule(
+            spec["workload"],
+            role=spec.get("profile_role", "npu"),
+            num_blocks=int(spec["num_blocks"]),
+        )
+        mo_override = spec.get("max_outstanding")
+        rs_override = (
+            parse_latency_to_ns(spec["request_spacing"], allow_zero=False)
+            if "request_spacing" in spec else None
+        )
+        tsv_path = os.path.abspath(os.path.join(summary_dir, f"{instance_id}_ops.tsv"))
+        write_schedule_tsv(
+            schedule,
+            tsv_path,
+            max_outstanding_override=mo_override,
+            request_spacing_ns_override=rs_override,
+        )
+        resolved_summary = os.path.abspath(
+            summary_path
+            if summary_path is not None
+            else os.path.join(summary_dir, f"{instance_id}_summary.json")
+        )
+        init_kwargs = dict(
+            schedule_path=tsv_path,
+            weight_base=spec["weight_base"],
+            weight_window_size=spec["weight_window_size"],
+            act_base=spec["act_base"],
+            act_window_size=spec["act_window_size"],
+            kv_base=spec["kv_base"],
+            kv_window_size=spec["kv_window_size"],
+            output_base=spec["output_base"],
+            output_window_size=spec["output_window_size"],
+            request_size=int(spec.get("request_size", 64)),
+            cache_line_size=cache_line_size,
+            max_outstanding=int(mo_override) if mo_override is not None else 16,
+            request_spacing=spec.get("request_spacing", "1ns"),
+            payload_seed=int(spec.get("payload_seed", 0x51)),
+            verify_mode=spec.get("verify_mode", "sampled"),
+            timeout=timeout,
+            summary_path=resolved_summary,
+            backend=memory_name,
+            connection=connection_name,
+            memory_settings=memory_settings,
+            crossbar_settings=crossbar_settings,
+            model_name=str(schedule["model"].get("name", instance_id)),
+            phase_mode=str(schedule["inference"].get("phase", "schedule")),
+        )
+        if coordinator is not None:
+            init_kwargs["coordinator"] = coordinator
+        sim_obj = SlmInitiator(**init_kwargs)
+        setattr(system, instance_id, sim_obj)
+        return sim_obj, (sim_obj.port,)
+
+
 register_initiator_adapter("dsp", SyntheticInitiatorAdapter("dsp", "DspInitiator"))
 register_initiator_adapter("npu", SyntheticInitiatorAdapter("npu", "NpuInitiator"))
 register_initiator_adapter("mcu", SyntheticInitiatorAdapter("mcu", "McuInitiator"))
+register_initiator_adapter("scheduler", ScheduleInitiatorAdapter())
 
 
 def preset_to_system_spec(

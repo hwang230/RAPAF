@@ -216,6 +216,96 @@ def compare_memory_bandwidth(gem5, root):
     assert 0 < bandwidth["ddr4"] < bandwidth["hbm2"], bandwidth
 
 
+def check_slm_inference(gem5, root):
+    base = {
+        "architecture": "crossbar",
+        "configuration": "config_a",
+        "connection": "xbar",
+        "memory": "ddr4",
+        "mem_size": "32MiB",
+        "timeout": "50ms",
+        "num_blocks": 2,
+        "workload": {
+            "type": "ai_inference",
+            "model": "qwen2.5-0.5b",
+            "phase": "prefill_decode",
+            "precision": "int4",
+            "prompt_len": 32,
+            "decode_tokens": 2,
+            "num_layers": 1,
+            "scale_factor": 0.02,
+            "verify_mode": "sampled",
+        },
+        "initiators": {"dsp": {}, "npu": {"max_outstanding": 8}, "mcu": {}},
+    }
+    for memory in ("ddr4", "hbm2"):
+        cfg = dict(base, memory=memory)
+        cfg_path = root / f"slm-{memory}.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        summaries = run(gem5, root, f"slm-xbar-{memory}", "--config", str(cfg_path))
+        npu = summaries["npu"]
+        assert npu["traffic_style"] == "ai_inference", npu["traffic_style"]
+        assert "prefill" in npu["phases_breakdown"], npu
+        assert "decode" in npu["phases_breakdown"], npu
+        if memory == "hbm2":
+            with (root / f"slm-xbar-{memory}" / "memory_metrics.json").open() as handle:
+                channels = json.load(handle)["memory_systems"]["hbm2"]["pseudo_channels"]
+            for name in ("dram", "dram_2"):
+                reads = channels[name]["dram"]["read_bursts"]
+                assert reads["supported"] and reads["value"] > 0, (name, reads)
+
+    chiplet_fast = dict(
+        base,
+        architecture="chiplet_naive",
+        connection="chiplet_naive",
+        interconnect={
+            "width": 16,
+            "frontend_latency": 1,
+            "forward_latency": 1,
+            "response_latency": 1,
+            "link_delay": "2ns",
+            "link_bandwidth": "16GiB/s",
+            "req_queue_size": 16,
+            "resp_queue_size": 16,
+            "flow_control": "none",
+        },
+    )
+    chiplet_slow = json.loads(json.dumps(chiplet_fast))
+    chiplet_slow["interconnect"]["link_delay"] = "20ns"
+    fast_cfg = root / "slm-chiplet-fast.json"
+    slow_cfg = root / "slm-chiplet-slow.json"
+    fast_cfg.write_text(json.dumps(chiplet_fast), encoding="utf-8")
+    slow_cfg.write_text(json.dumps(chiplet_slow), encoding="utf-8")
+    fast_npu = run(gem5, root, "slm-chiplet-fast", "--config", str(fast_cfg))["npu"]
+    slow_npu = run(gem5, root, "slm-chiplet-slow", "--config", str(slow_cfg))["npu"]
+    assert slow_npu["latency_ticks"]["mean_read"] > fast_npu["latency_ticks"]["mean_read"], (
+        fast_npu["latency_ticks"], slow_npu["latency_ticks"]
+    )
+
+
+def check_unified_scheduler(gem5, root):
+    # 1. Config A running legacy synthetic + ai_kernel workloads via --engine=schedule
+    sched_conv = run(
+        gem5, root, "sched-config-a-conv",
+        "--engine", "schedule", "--workload", "ai_kernel", "--kernel", "convolution",
+        "--memory", "ddr4", "--connection", "xbar", "--num-blocks", "2",
+    )
+    assert sched_conv["dsp"]["traffic_style"] == "ai_inference"
+    assert sched_conv["npu"]["verification_passed"]
+
+    # 2. Custom multi-chiplet topology using ScheduleInitiatorAdapter across all 4 initiators
+    outdir = root / "sched-custom-3die"
+    outdir.mkdir()
+    manifest_path = ROOT / "experiments" / "cases" / "custom-multichiplet-slm.json"
+    cmd = [str(gem5), f"--outdir={outdir}", str(CONFIG), "--config", str(manifest_path)]
+    completed = subprocess.run(cmd, text=True, capture_output=True)
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+    for iid in ("slm_npu", "pipe_npu", "dsp_0", "mcu_0"):
+        with (outdir / f"{iid}_summary.json").open() as handle:
+            summary = json.load(handle)
+        successful(summary, f"sched-custom-3die/{iid}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gem5", type=pathlib.Path, required=True)
@@ -320,6 +410,8 @@ def main():
 
         compare_memory_bandwidth(args.gem5, root)
         check_chiplet_naive(args.gem5, root)
+        check_slm_inference(args.gem5, root)
+        check_unified_scheduler(args.gem5, root)
 
 
 if __name__ == "__main__":

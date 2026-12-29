@@ -8,7 +8,7 @@ from workloads import CONFIGURATIONS, KERNELS, ROLES, WORKLOADS
 SCALAR_FIELDS = {
     "memory", "connection", "mem_size", "simple_latency",
     "simple_bandwidth", "sys_clock", "cache_line_size", "timeout",
-    "summary", "metrics_json", "metrics_csv", "num_blocks",
+    "summary", "metrics_json", "metrics_csv", "num_blocks", "engine",
 }
 
 
@@ -78,13 +78,19 @@ def apply_manifest(args, manifest):
         args.workload_type = workload.get("type", "synthetic")
         args.kernel = workload.get("kernel")
         args.workload_size = workload.get("size", "default")
+        args.slm_options = {
+            k: v for k, v in workload.items()
+            if k not in ("type", "kernel", "size")
+        } if args.workload_type in ("ai_inference", "pipeline", "custom_op") else {}
         args.initiator_configs = manifest.get("initiators", {})
     elif "agents" in manifest:
         workload, configs = _legacy_agents(manifest["agents"])
         args.workload_type = workload["type"]
         args.kernel = workload.get("kernel")
+        args.slm_options = {}
         args.initiator_configs = configs
     else:
+        args.slm_options = {}
         args.initiator_configs = manifest.get("initiators", {})
 
     if "system" in manifest:
@@ -113,6 +119,12 @@ def resolved_manifest(args, profiles):
         result["workload"]["kernel"] = args.kernel
         if getattr(args, "workload_size", "default") != "default":
             result["workload"]["size"] = args.workload_size
+    elif args.workload_type in ("ai_inference", "pipeline", "custom_op"):
+        slm_meta = getattr(args, "resolved_slm_meta", None)
+        if slm_meta:
+            result["workload"].update(slm_meta)
+        else:
+            result["workload"].update(getattr(args, "slm_options", {}) or {})
     result["configuration"] = args.configuration
     norm_sys = getattr(args, "normalized_system_spec", None)
     if norm_sys is not None:
