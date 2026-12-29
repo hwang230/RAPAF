@@ -43,6 +43,8 @@ citations.bib
 /experiments/*
 !/experiments/cases/
 !/experiments/cases/**
+!/experiments/workloads/
+!/experiments/workloads/**
 
 # Local gem5 checkout captures, spreadsheet artifacts, and root-level reports
 /dsp_summary.json

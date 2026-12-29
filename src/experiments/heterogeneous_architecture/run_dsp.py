@@ -60,6 +60,22 @@ from memory_targets import (
     SingleChannelDDR5Target,
 )
 from metrics import MemoryMetricBundle, write_metric_outputs
+from scheduler import (
+    SCHEDULE_ENGINES,
+    compute_initiator_windows,
+    parse_latency_to_ns,
+    resolve_schedule,
+    write_schedule_tsv,
+)
+from slm_workloads import (
+    SLM_PHASES,
+    SLM_PRECISIONS,
+    SLM_VERIFY_MODES,
+    build_qwen_schedule,
+    compute_slm_window_layout,
+    load_slm_schedule,
+    write_slm_schedule_tsv,
+)
 from system_builder import (
     instantiate_custom_topology,
     normalize_system_spec,
@@ -122,6 +138,19 @@ def arguments():
     parser.add_argument("--metrics-csv", default="memory_metrics.csv")
     parser.add_argument("--workload", choices=WORKLOADS, default="synthetic")
     parser.add_argument("--kernel", choices=KERNELS)
+    parser.add_argument("--slm-schedule", help="Optional pre-extracted slm_schedule_v1 JSON path")
+    parser.add_argument("--slm-model", default="qwen2.5-0.5b",
+                        help="Qwen SLM model preset name (for --workload=ai_inference)")
+    parser.add_argument("--slm-phase", choices=SLM_PHASES, default="prefill_decode")
+    parser.add_argument("--slm-precision", choices=SLM_PRECISIONS, default="int4")
+    parser.add_argument("--slm-prompt-len", type=positive_int, default=128)
+    parser.add_argument("--slm-decode-tokens", type=nonnegative_int, default=8)
+    parser.add_argument("--slm-layers", type=positive_int, default=2)
+    parser.add_argument("--slm-include-lm-head", action="store_true")
+    parser.add_argument("--slm-scale-factor", type=float, default=1.0)
+    parser.add_argument("--verify-mode", choices=SLM_VERIFY_MODES, default="sampled")
+    parser.add_argument("--engine", choices=SCHEDULE_ENGINES, default="auto",
+                        help="Initiator engine: auto, legacy, or unified schedule")
     parser.add_argument("--configuration", choices=CONFIGURATIONS,
                         default="config_a")
     parser.add_argument("--agents", help=argparse.SUPPRESS)
@@ -129,6 +158,8 @@ def arguments():
     args.initiator_configs = {}
     args.interconnect_options = {}
     args.config_manifest = {}
+    args.slm_options = {}
+    args.resolved_slm_meta = None
     args.system_spec = None
     args.normalized_system_spec = None
     # Standalone command lines use the same synthetic workload default as
@@ -191,6 +222,150 @@ def _uses_custom_system(args):
     )
 
 
+def _parse_latency_ns(value):
+    if isinstance(value, (int, float)):
+        return max(1, int(round(value)))
+    text = str(value).strip().lower()
+    if text.endswith("ns"):
+        return max(1, int(round(float(text[:-2]))))
+    if text.endswith("ps"):
+        return max(1, int(round(float(text[:-2]) / 1000.0)))
+    if text.endswith("us"):
+        return max(1, int(round(float(text[:-2]) * 1000.0)))
+    if text.endswith("ms"):
+        return max(1, int(round(float(text[:-2]) * 1_000_000.0)))
+    raise ValueError(f"unsupported latency string for SLM request_spacing: {value!r}")
+
+
+def _resolve_schedule_path(raw_path, config_path=None):
+    if os.path.isabs(raw_path) and os.path.exists(raw_path):
+        return raw_path
+    candidates = [raw_path]
+    if config_path:
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(config_path)), raw_path))
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    candidates.append(os.path.join(repo_root, raw_path))
+    for candidate in candidates:
+        if os.path.exists(candidate):
+            return os.path.abspath(candidate)
+    raise ValueError(f"SLM schedule file not found: {raw_path!r}")
+
+
+def resolve_slm_runtime(args, memory_size):
+    opts = dict(getattr(args, "slm_options", {}) or {})
+    schedule_path = opts.get("schedule", getattr(args, "slm_schedule", None))
+    verify_mode = opts.get("verify_mode", getattr(args, "verify_mode", "sampled"))
+    if verify_mode not in SLM_VERIFY_MODES:
+        raise ValueError(
+            f"unsupported SLM verify_mode {verify_mode!r} "
+            f"(expected one of: {', '.join(SLM_VERIFY_MODES)})"
+        )
+    if schedule_path:
+        resolved_path = _resolve_schedule_path(schedule_path, getattr(args, "config", None))
+        schedule = load_slm_schedule(resolved_path)
+    else:
+        schedule = build_qwen_schedule(
+            model=opts.get("model", getattr(args, "slm_model", "qwen2.5-0.5b")),
+            phase=opts.get("phase", getattr(args, "slm_phase", "prefill_decode")),
+            prompt_len=int(opts.get("prompt_len", getattr(args, "slm_prompt_len", 128))),
+            decode_tokens=int(opts.get("decode_tokens", getattr(args, "slm_decode_tokens", 8))),
+            precision=opts.get("precision", getattr(args, "slm_precision", "int4")),
+            activation_precision=opts.get("activation_precision", "fp16"),
+            kv_precision=opts.get("kv_precision", "fp16"),
+            num_layers=int(opts.get("num_layers", getattr(args, "slm_layers", 2))),
+            include_lm_head=bool(opts.get("include_lm_head", getattr(args, "slm_include_lm_head", False))),
+            on_chip_sram_bytes=int(opts.get("on_chip_sram_bytes", 524_288)),
+            peak_flops=int(opts.get("peak_flops", 1_000_000_000_000)),
+            scale_factor=float(opts.get("scale_factor", getattr(args, "slm_scale_factor", 1.0))),
+        )
+    windows = compute_slm_window_layout(
+        memory_size,
+        cache_line_size=args.cache_line_size,
+    )
+    meta = {
+        "model": schedule["model"]["name"],
+        "phase": schedule["inference"]["phase"],
+        "precision": schedule["inference"]["precision"],
+        "prompt_len": schedule["inference"]["prompt_len"],
+        "decode_tokens": schedule["inference"]["decode_tokens"],
+        "num_layers": schedule["model"]["num_hidden_layers_simulated"],
+        "scale_factor": schedule["inference"]["scale_factor"],
+        "verify_mode": verify_mode,
+        "num_ops": schedule["summary"]["num_ops"],
+    }
+    if schedule_path:
+        meta["schedule"] = schedule_path
+    return schedule, windows, meta
+
+
+def _uses_schedule_engine(args, role):
+    engine = getattr(args, "engine", "auto")
+    if engine == "schedule":
+        return True
+    if engine == "legacy":
+        if role == "npu" and args.workload_type in ("ai_inference", "pipeline", "custom_op"):
+            raise ValueError(f"workload={args.workload_type!r} requires unified schedule engine")
+        return False
+    return role == "npu" and args.workload_type in ("ai_inference", "pipeline", "custom_op")
+
+
+def _resolve_role_schedule(args, role, profile, blocks):
+    if role == "npu" and args.workload_type in ("ai_inference", "pipeline", "custom_op"):
+        if args.workload_type == "ai_inference":
+            schedule, _, slm_meta = resolve_slm_runtime(args, toMemorySize(args.mem_size))
+            return schedule, slm_meta
+        wspec = {"type": args.workload_type, **(getattr(args, "slm_options", {}) or {})}
+        schedule = resolve_schedule(
+            wspec, role=role, profile=profile, num_blocks=blocks,
+            config_path=getattr(args, "config", None),
+        )
+        verify_mode = wspec.get("verify_mode", getattr(args, "verify_mode", "sampled"))
+        meta = {
+            "model": schedule["model"]["name"],
+            "phase": schedule["inference"]["phase"],
+            "verify_mode": verify_mode,
+            "num_ops": schedule["summary"]["num_ops"],
+        }
+        return schedule, meta
+
+    wspec = {"type": "synthetic"}
+    if role == "npu" and args.workload_type == "ai_kernel":
+        wspec = {"type": "ai_kernel", "kernel": args.kernel}
+        if getattr(args, "workload_size", "default") not in (None, "", "default"):
+            wspec["size"] = args.workload_size
+    schedule = resolve_schedule(
+        wspec, role=role, profile=profile, num_blocks=blocks,
+        config_path=getattr(args, "config", None),
+    )
+    meta = {
+        "model": schedule["model"]["name"],
+        "phase": schedule["inference"]["phase"],
+        "verify_mode": getattr(args, "verify_mode", "sampled"),
+        "num_ops": schedule["summary"]["num_ops"],
+    }
+    return schedule, meta
+
+
+def _allocate_scheduled_windows(args, scheduled_roles, memory_size):
+    base = 0x100000
+    if len(scheduled_roles) == 1:
+        return {scheduled_roles[0]: compute_slm_window_layout(memory_size, cache_line_size=args.cache_line_size)}
+    avail = memory_size - base
+    if avail <= 0:
+        raise ValueError(f"mem_size ({memory_size} bytes) too small for scheduled roles")
+    align = 0x1000
+    per_role = ((avail // len(scheduled_roles)) // align) * align
+    windows_by_role = {}
+    cursor = base
+    for role in scheduled_roles:
+        win = compute_initiator_windows(
+            cursor, per_role, cache_line_size=args.cache_line_size, window_align=align
+        )
+        windows_by_role[role] = win
+        cursor += per_role
+    return windows_by_role
+
+
 def validate(args):
     if args.configuration not in CONFIGURATIONS:
         raise ValueError("unsupported hardware configuration")
@@ -198,7 +373,7 @@ def validate(args):
         raise ValueError("unknown workload type")
     if args.workload_type == "ai_kernel" and args.kernel not in KERNELS:
         raise ValueError("AI-kernel workload requires a supported kernel")
-    if args.workload_type == "synthetic" and args.kernel:
+    if args.workload_type in ("synthetic", "ai_inference", "pipeline", "custom_op") and args.kernel:
         raise ValueError("kernel can only be set for an AI-kernel workload")
     if args.connection == "direct":
         raise ValueError("Configuration A has multiple initiators; select an interconnect")
@@ -235,12 +410,44 @@ def validate(args):
 
     memory_size = toMemorySize(args.mem_size)
     profiles = profiles_for_args(args)
+    scheduled_roles = [r for r in profiles if _uses_schedule_engine(args, r)]
+    scheduled_windows = (
+        _allocate_scheduled_windows(args, scheduled_roles, memory_size)
+        if scheduled_roles else {}
+    )
     occupied = []
     for name, profile in profiles.items():
         blocks = int(args.initiator_configs.get(name, {}).get(
             "num_blocks", profile.work_blocks or args.num_blocks))
         if blocks <= 0:
             raise ValueError(f"{name}: num_blocks must be positive")
+        if name in scheduled_windows:
+            schedule, slm_meta = _resolve_role_schedule(args, name, profile, blocks)
+            if name == "npu":
+                args.resolved_slm_meta = slm_meta
+            windows = scheduled_windows[name]
+            for op in schedule["ops"]:
+                if op["request_size"] > args.cache_line_size or args.cache_line_size % op["request_size"]:
+                    raise ValueError(f"{name} scheduled op {op['op_id']}: request_size must divide cache_line_size")
+                if args.memory == HBM2Target.stable_name and op["request_size"] > HBM2Target.interleave_bytes:
+                    raise ValueError(
+                        f"{name} scheduled op {op['op_id']}: HBM2 requests must fit within a single "
+                        f"{HBM2Target.interleave_bytes}-byte stripe"
+                    )
+            slm_ranges = [
+                (windows["weight_base"], windows["weight_base"] + windows["weight_window_size"]),
+                (windows["act_base"], windows["act_base"] + windows["act_window_size"]),
+                (windows["kv_base"], windows["kv_base"] + windows["kv_window_size"]),
+                (windows["output_base"], windows["output_base"] + windows["output_window_size"]),
+            ]
+            for start, end in slm_ranges:
+                if end > memory_size:
+                    raise ValueError(f"{name}: scheduled memory windows exceed mem_size")
+                for other_start, other_end, owner in occupied:
+                    if start < other_end and other_start < end:
+                        raise ValueError(f"{name}: scheduled memory window overlaps {owner}")
+                occupied.append((start, end, name))
+            continue
         if profile.request_size > args.cache_line_size:
             raise ValueError(f"{name}: request size cannot exceed cache-line size")
         if args.cache_line_size % profile.request_size:
@@ -358,11 +565,69 @@ def build_system(args):
     summary_dir = getattr(m5.options, "outdir", os.getcwd())
     coordinator = TrafficRunCoordinator(expected_agents=len(enabled))
     system.coordinator = coordinator
+    scheduled_roles = [r for r in enabled if _uses_schedule_engine(args, r)]
+    scheduled_windows = (
+        _allocate_scheduled_windows(args, scheduled_roles, toMemorySize(args.mem_size))
+        if scheduled_roles else {}
+    )
     for name in enabled:
         profile = profiles[name]
         role_options = args.initiator_configs.get(name, {})
         blocks = int(role_options.get(
             "num_blocks", profile.work_blocks or args.num_blocks))
+        if name in scheduled_windows:
+            from m5.objects import SlmInitiator
+
+            schedule, slm_meta = _resolve_role_schedule(args, name, profile, blocks)
+            if name == "npu":
+                args.resolved_slm_meta = slm_meta
+            windows = scheduled_windows[name]
+            mo_override = role_options.get("max_outstanding")
+            rs_override = (
+                parse_latency_to_ns(role_options["request_spacing"], allow_zero=False)
+                if "request_spacing" in role_options else None
+            )
+            tsv_path = os.path.abspath(os.path.join(summary_dir, f"{name}_ops.tsv"))
+            write_schedule_tsv(
+                schedule,
+                tsv_path,
+                max_outstanding_override=mo_override,
+                request_spacing_ns_override=rs_override,
+            )
+            summary_dest = os.path.abspath(
+                (args.summary if os.path.isabs(args.summary) else
+                 os.path.join(summary_dir, args.summary)) if name == "dsp" else
+                os.path.join(summary_dir, f"{name}_summary.json")
+            )
+            slm_kwargs = dict(
+                schedule_path=tsv_path,
+                weight_base=windows["weight_base"],
+                weight_window_size=windows["weight_window_size"],
+                act_base=windows["act_base"],
+                act_window_size=windows["act_window_size"],
+                kv_base=windows["kv_base"],
+                kv_window_size=windows["kv_window_size"],
+                output_base=windows["output_base"],
+                output_window_size=windows["output_window_size"],
+                request_size=profile.request_size,
+                cache_line_size=args.cache_line_size,
+                max_outstanding=int(mo_override) if mo_override is not None else profile.max_outstanding,
+                request_spacing=role_options.get("request_spacing", profile.request_spacing),
+                payload_seed=int(role_options.get("payload_seed", profile.payload_seed)),
+                verify_mode=slm_meta["verify_mode"],
+                timeout=args.timeout,
+                summary_path=summary_dest,
+                backend=args.memory,
+                connection=args.connection,
+                memory_settings=memory_settings,
+                crossbar_settings="none",
+                model_name=str(slm_meta["model"]),
+                phase_mode=str(slm_meta["phase"]),
+            )
+            if coordinator is not None:
+                slm_kwargs["coordinator"] = coordinator
+            setattr(system, name, SlmInitiator(**slm_kwargs))
+            continue
         cls = initiator_classes[name]
         init_kwargs = dict(
             request_size=profile.request_size,

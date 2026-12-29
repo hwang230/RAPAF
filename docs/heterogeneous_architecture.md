@@ -213,6 +213,42 @@ retain the summaries and native gem5 statistics.
 
 There is no cache/coherence hierarchy, local DSP memory, dashboard, or DSE
 loop. Credit-based chiplet interconnect remains a future extension.
+
+## SLM Inference Workload Driver (`ai_inference`, Qwen)
+
+`--workload=ai_inference` drives the Configuration A NPU via `SlmInitiator`, a
+schedule-driven C++ SimObject that executes heterogeneous transformer operator
+sequences (`qkv_proj`, `gqa_attn`, `o_proj`, `swiglu_mlp`, optional `lm_head`)
+across **prefill** (compute-heavy tiled GEMMs + KV-cache writes) and
+**autoregressive decode** (memory-bandwidth-bound weight streaming + growing
+KV-cache reads), while DSP and MCU issue concurrent real-time/control traffic.
+
+Offline HuggingFace Qwen schedules (`slm_schedule_v1`) can be generated with
+`tools/extract_qwen_workload.py` (stdlib-only `--mode config` for
+`Qwen/Qwen2.5-0.5B`, `Qwen/Qwen2.5-1.5B`, `Qwen/Qwen3-0.6B`, or local HF
+`config.json`; optional `--mode hf_hooks` when `torch` and `transformers` are
+installed):
+
+```sh
+python3 tools/extract_qwen_workload.py \
+  --model Qwen/Qwen2.5-0.5B --phase prefill_decode \
+  --prompt-len 128 --decode-tokens 8 --precision int4 --num-layers 2 \
+  --output experiments/workloads/qwen2.5-0.5b-prefill128-decode8-int4-2l.json
+```
+
+Run Configuration A with the Qwen SLM workload directly or via a manifest:
+
+```sh
+../gem5/build/Garnet_standalone/gem5.opt --outdir=out/qwen-slm-ddr4 \
+  src/experiments/heterogeneous_architecture/run_dsp.py \
+  --config experiments/cases/qwen-slm-base.json
+```
+
+`SlmInitiator` maps weights, activations, KV-cache, and outputs into four
+non-overlapping, cache-line- and 64B-HBM2-stripe-aligned physical windows above
+`0x100000`, supports `verify_mode` (`sampled` default, `none`, `final`), and
+emits per-phase (`prefill`, `decode`) and per-op latency/bandwidth breakdowns
+in `npu_summary.json`.
 Native monitor/controller statistics are collected from the completed gem5
 run; the per-agent summary defines the precise measured workload interval,
 while initialization and verification remain separately counted. The packet

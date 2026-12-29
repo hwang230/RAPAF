@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 ROLES = ("dsp", "npu", "mcu")
 KERNELS = ("convolution", "attention", "gemm", "rnn")
-WORKLOADS = ("synthetic", "ai_kernel")
+WORKLOADS = ("synthetic", "ai_kernel", "ai_inference", "pipeline", "custom_op")
 CONFIGURATIONS = ("config_a", "custom")
 PRESET_SIZES = ("small", "medium", "large")
 
@@ -857,6 +857,21 @@ def _resolve_role_profile(role, workload, kernel, overrides):
         raise ValueError(f"unknown workload type: {workload}")
     if workload == "synthetic" or role != "npu":
         return _profile(role, ROLE_DEFAULTS[role], overrides)
+    if workload in ("ai_inference", "pipeline", "custom_op"):
+        ai_inf_defaults = dict(ROLE_DEFAULTS["npu"])
+        ai_inf_defaults.update(
+            read_streams=("weights", "activations", "kv_cache"),
+            write_streams=("activations_out", "kv_cache_append"),
+            input_base=DEFAULT_AI_BASE,
+            max_outstanding=16,
+            request_spacing="1ns",
+            traffic_style=workload,
+        )
+        valid_overrides = {
+            k: v for k, v in overrides.items()
+            if k in WorkloadProfile.__dataclass_fields__ and k != "initiator"
+        }
+        return _profile(role, ai_inf_defaults, valid_overrides)
     if kernel not in KERNELS:
         raise ValueError(f"unknown AI kernel: {kernel}")
     if kernel in ("convolution", "gemm"):

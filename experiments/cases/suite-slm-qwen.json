@@ -1,0 +1,24 @@
+{
+  "manifest": "qwen-slm-base.json",
+  "overrides": {
+    "architecture": "chiplet_naive",
+    "connection": "chiplet_naive",
+    "interconnect": {
+      "width": 16,
+      "frontend_latency": 1,
+      "forward_latency": 1,
+      "response_latency": 1,
+      "link_delay": "5ns",
+      "link_bandwidth": "16GiB/s",
+      "req_queue_size": 16,
+      "resp_queue_size": 16,
+      "flow_control": "none"
+    }
+  },
+  "crossbar_references": true,
+  "axes": {
+    "memory": ["ddr4", "ddr5", "hbm2"],
+    "workload.phase": ["prefill", "decode", "prefill_decode"],
+    "interconnect.link_delay": ["2ns", "10ns"]
+  }
+}

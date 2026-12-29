@@ -40,11 +40,16 @@ SOURCE_FILES = [SIM, HERE / "src/experiments/heterogeneous_architecture/experime
                 HERE / "src/experiments/heterogeneous_architecture/interconnects.py",
                 HERE / "src/experiments/heterogeneous_architecture/memory_targets.py",
                 HERE / "src/experiments/heterogeneous_architecture/workloads.py",
+                HERE / "src/experiments/heterogeneous_architecture/slm_workloads.py",
+                HERE / "src/experiments/heterogeneous_architecture/scheduler.py",
                 HERE / "src/experiments/heterogeneous_architecture/metrics.py",
                 HERE / "src/experiments/heterogeneous_architecture/qos_contracts.py",
                 HERE / "src/experiments/heterogeneous_architecture/system_builder.py",
                 HERE / "src/experiments/heterogeneous_architecture/fairness.py",
                 HERE / "src/configuration/configurationA/synthetic_initiator_base.cc",
+                HERE / "src/configuration/configurationA/SlmInitiator.py",
+                HERE / "src/configuration/configurationA/slm_initiator.hh",
+                HERE / "src/configuration/configurationA/slm_initiator.cc",
                 HERE / "src/configuration/interconnect/ChipletLink.py",
                 HERE / "src/configuration/interconnect/chiplet_link.hh",
                 HERE / "src/configuration/interconnect/chiplet_link.cc",
@@ -140,6 +145,9 @@ SWEEP_PARAMETERS = {
     "interconnect.resp_queue_size",
     "memory",
     "workload.size",
+    "workload.phase",
+    "workload.precision",
+    "workload.decode_tokens",
 }
 CHIPLET_SWEEP_PARAMETERS = {
     "interconnect.link_delay",
@@ -704,6 +712,13 @@ def nominal_sweep_value(base, parameter):
         if isinstance(workload, dict):
             return workload.get("size", "default")
         return "default"
+    if parameter in ("workload.phase", "workload.precision", "workload.decode_tokens"):
+        field = parameter.split(".", 1)[1]
+        workload = base.get("workload", {})
+        defaults = {"phase": "prefill_decode", "precision": "int4", "decode_tokens": 8}
+        if isinstance(workload, dict):
+            return workload.get(field, defaults[field])
+        return defaults[field]
     match = INITIATOR_SWEEP_RE.match(parameter)
     if match:
         init_id, field = match.group(1), match.group(2)
@@ -751,6 +766,15 @@ def validate_sweep_value(parameter, value):
     elif parameter == "workload.size":
         if not isinstance(value, str) or value not in WORKLOAD_SIZES:
             raise ValueError(f"workload.size values must be one of {', '.join(WORKLOAD_SIZES)}")
+    elif parameter == "workload.phase":
+        if not isinstance(value, str) or value not in ("prefill", "decode", "prefill_decode"):
+            raise ValueError("workload.phase values must be one of prefill, decode, prefill_decode")
+    elif parameter == "workload.precision":
+        if not isinstance(value, str) or value not in ("fp16", "int8", "int4"):
+            raise ValueError("workload.precision values must be one of fp16, int8, int4")
+    elif parameter == "workload.decode_tokens":
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("workload.decode_tokens values must be positive integers")
     else:
         raise ValueError(f"unsupported sweep parameter: {parameter}")
 
@@ -766,7 +790,7 @@ def set_dotted(obj, key, value):
         raise ValueError(f"unsupported sweep parameter: {key}")
     parts = key.split(".")
     if len(parts) == 1:
-        if key not in obj:
+        if key not in obj and key != "engine":
             raise ValueError(f"unsupported sweep parameter: {key}")
         obj[key] = value
         return
@@ -789,7 +813,8 @@ def set_dotted(obj, key, value):
             raise ValueError(f"unsupported sweep parameter: {key}")
         init_cfg[field] = value
         return
-    if key == "workload.size":
+    if key in ("workload.size", "workload.phase", "workload.precision", "workload.decode_tokens"):
+        field = key.split(".", 1)[1]
         workload = obj.get("workload")
         if isinstance(workload, str):
             workload = {"type": workload}
@@ -799,7 +824,7 @@ def set_dotted(obj, key, value):
             obj["workload"] = workload
         elif not isinstance(workload, dict):
             raise ValueError(f"unsupported sweep parameter: {key}")
-        workload["size"] = value
+        workload[field] = value
         return
     if len(parts) == 2 and parts[0] == "interconnect":
         interconnect = obj.setdefault(
