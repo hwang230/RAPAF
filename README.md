@@ -17,6 +17,7 @@ src/experiments/heterogeneous_architecture/        Run configuration and workloa
 src/experiments/experiments.py                     Sweep and report driver
 tests/heterogeneous_architecture/                  End-to-end acceptance tests
 docs/                                             Project behavior and research notes
+docs/scheduler/README.md                          Unified modular scheduler & Qwen SLM guide
 experiments/                                      Local results and experiment manifests
 patches/                                          Optional project-specific gem5 patches
 ```
