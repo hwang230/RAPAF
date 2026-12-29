@@ -11,6 +11,12 @@ from math import gcd
 import os
 import re
 
+from caches import (
+    attach_initiator_cache,
+    attach_shared_caches,
+    normalize_caches_config,
+    normalize_initiator_cache_spec,
+)
 from scheduler import (
     compute_initiator_windows,
     parse_latency_to_ns,
@@ -82,6 +88,7 @@ ALLOWED_SYSTEM_KEYS = frozenset({
     "links",
     "memory_chiplet",
     "name",
+    "shared_caches",
 })
 
 ALLOWED_LINK_KEYS = frozenset({
@@ -129,6 +136,7 @@ _DYNAMIC_KERNEL_OVERRIDE_KEYS = frozenset({
 
 _STRUCTURAL_INITIATOR_KEYS = frozenset({
     "auto_address",
+    "cache",
     "chiplet",
     "kind",
     "num_blocks",
@@ -553,6 +561,8 @@ class SyntheticInitiatorAdapter(ComponentAdapter):
         }
         if traffic_class is not None:
             normalized["traffic_class"] = traffic_class
+        if spec.get("cache") is not None:
+            normalized["cache"] = normalize_initiator_cache_spec(spec["cache"], f"{label}.cache")
         return normalized
 
     def allocate_addresses(
@@ -826,6 +836,7 @@ class ScheduleInitiatorAdapter(ComponentAdapter):
     _ALLOWED_KEYS = frozenset({
         "auto_address",
         "base_addr",
+        "cache",
         "chiplet",
         "kind",
         "max_outstanding",
@@ -932,6 +943,8 @@ class ScheduleInitiatorAdapter(ComponentAdapter):
             normalized["request_spacing"] = rs
         if "traffic_class" in spec and spec["traffic_class"] is not None:
             normalized["traffic_class"] = str(spec["traffic_class"]).strip()
+        if spec.get("cache") is not None:
+            normalized["cache"] = normalize_initiator_cache_spec(spec["cache"], f"{label}.cache")
         if "base_addr" in spec:
             normalized["base_addr"] = int(spec["base_addr"])
         for wk in (
@@ -1583,6 +1596,19 @@ def normalize_system_spec(
         if not isinstance(raw_system["description"], str):
             raise ValueError("system.description must be a string")
         normalized_system["description"] = raw_system["description"]
+    if raw_system.get("shared_caches") is not None:
+        norm_sh = normalize_caches_config(
+            {"shared": raw_system["shared_caches"]},
+            ordered_initiators.keys(),
+        )["shared"]
+        for sh_id, sh_spec in norm_sh.items():
+            member_chiplets = {ordered_initiators[m]["chiplet"] for m in sh_spec["initiators"]}
+            if len(member_chiplets) != 1:
+                raise ValueError(
+                    f"system.shared_caches.{sh_id}: all connected initiators must reside on "
+                    f"the same chiplet (got {sorted(member_chiplets)})"
+                )
+        normalized_system["shared_caches"] = norm_sh
     return normalized_system
 
 
@@ -1675,6 +1701,12 @@ def instantiate_custom_topology(
         xbars[chiplet_id] = xbar
 
     enabled_ids = list(initiators.keys())
+    per_chiplet_ports = {cid: {} for cid in xbars}
+    shared_caches = normalized_spec.get("shared_caches") or {}
+    shared_members = {
+        m for sh in shared_caches.values() for m in sh["initiators"]
+    }
+    created_caches = []
     for instance_id, inst_spec in initiators.items():
         adapter = get_initiator_adapter(inst_spec["role"])
         chiplet_id = inst_spec["chiplet"]
@@ -1712,7 +1744,26 @@ def instantiate_custom_topology(
             setattr(system, instance_id, sim_obj)
         if not isinstance(req_ports, (list, tuple)):
             req_ports = (req_ports,)
-        for port in req_ports:
+        if inst_spec.get("cache") is not None:
+            req_ports, cnames = attach_initiator_cache(
+                system, instance_id, req_ports, inst_spec["cache"], cache_line_size,
+                add_poc=(instance_id not in shared_members),
+            )
+            created_caches.extend(cnames)
+        per_chiplet_ports[chiplet_id][instance_id] = tuple(req_ports)
+
+    for chiplet_id, ports_map in per_chiplet_ports.items():
+        if not ports_map:
+            continue
+        chiplet_shared = {
+            cid: spec for cid, spec in shared_caches.items()
+            if spec["initiators"][0] in ports_map
+        }
+        final_ports, sh_names = attach_shared_caches(
+            system, ports_map, chiplet_shared, cache_line_size
+        )
+        created_caches.extend(sh_names)
+        for port in final_ports:
             xbars[chiplet_id].cpu_side_ports = port
 
     if active_links:
@@ -1752,5 +1803,6 @@ def instantiate_custom_topology(
         "initiator_hops_to_memory": {
             iid: hop_counts.get(initiators[iid]["chiplet"], 0) for iid in enabled_ids
         },
+        "caches": created_caches,
     }
     return enabled_ids, topology_metadata

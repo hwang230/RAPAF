@@ -168,7 +168,25 @@ python3 src/experiments/experiments.py run-grid \
 
 ---
 
-## 5. Determinism & Legacy Parity Notes
+## 5. Customizable Per-Initiator & Shared Caches (`caches.py`)
+
+Any initiator (`config_a` or `custom` multi-chiplet) can optionally attach private L1/L2 caches and/or connect to a shared cache (`caches.py`, default OFF so uncached baselines remain untouched):
+
+- **Selective connectivity:** Choose exactly which initiators get private caches (`caches.initiators.<id>` or `system.initiators.<id>.cache`) and which subset shares an L2/LLC (`caches.shared.<id>.initiators` or `system.shared_caches.<id>.initiators`), while other initiators (e.g., `mcu`) bypass directly to the interconnect.
+- **Cache structures:**
+  - `structure: "unified"` — `l1` -> optional `l2` (1-port initiators: `dsp`, `npu`, `mcu`, `scheduler`).
+  - `structure: "split"` — `l1i` + `l1d` -> internal crossbar -> optional `l2` (2-port initiators such as future `cpu` `icache_port` + `dcache_port`; rejected with `ValueError` on 1-port initiators).
+- **Policies:**
+  - `write_policy`: `"write_back"` (native gem5 `NoncoherentCache`/`Cache`; `"write_through"` is explicitly rejected rather than faked).
+  - `allocate_policy`: `"write_allocate"` or `"no_write_allocate"` (uses gem5 `WriteAllocator`).
+  - `clusivity`: `"mostly_incl"` or `"mostly_excl"` (with automatic or explicit `writeback_clean`).
+  - `replacement_policy`: `"lru"`, `"fifo"`, `"random"`, `"tree_plru"`, `"brrip"`, `"lfu"`.
+- **Example manifest:** `experiments/cases/qwen-slm-cached.json` (NPU private L1 no-write-allocate + exclusive L2 BRRIP, DSP private L1 FIFO, shared 1 MiB TreePLRU LLC for NPU+DSP, uncached MCU).
+- **Stats:** Native gem5 cache counters (`overall_hits`, `overall_misses`, `overall_miss_rate`, `overall_avg_miss_latency_ticks`, `writebacks`, `replacements`) are automatically collected into `memory_metrics.json["caches"]`.
+
+---
+
+## 6. Determinism & Legacy Parity Notes
 
 - **100% Deterministic:** Identical runs on `--engine=schedule` produce bit-exact results across every counter (`payload`, `latency_ticks`, `requests`, `elapsed_ticks`).
 - **Parity vs. Legacy `SyntheticInitiatorBase`:** On the full 520-point Suite C grid (`suite-c-unified-scheduler.json`), sustained AI kernels match legacy NPU throughput within `0.0%–0.6%` (`Conv(L) HBM2`: `6.57` vs. `6.57 GB/s`; `GEMM(L) HBM2`: `9.93` vs. `9.95 GB/s`) and reproduce the exact `q=2 -> q=4` link stall cliff while running **`1.9×` faster** (`7.15 min` vs. `13.59 min`).

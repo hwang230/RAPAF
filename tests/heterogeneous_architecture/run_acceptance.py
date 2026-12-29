@@ -306,6 +306,30 @@ def check_unified_scheduler(gem5, root):
         successful(summary, f"sched-custom-3die/{iid}")
 
 
+def check_custom_caches(gem5, root):
+    # 1. Config A Qwen SLM with private L1 (no_write_allocate) + exclusive L2 (BRRIP) + shared LLC (TreePLRU)
+    cached_manifest = ROOT / "experiments" / "cases" / "qwen-slm-cached.json"
+    summaries = run(gem5, root, "slm-cached", "--config", str(cached_manifest))
+    assert summaries["npu"]["verification_passed"]
+    with (root / "slm-cached" / "memory_metrics.json").open() as handle:
+        metrics = json.load(handle)
+    caches = metrics.get("caches", {})
+    for cname in ("npu_l1", "npu_l2", "dsp_l1", "shared_ai_rt_llc"):
+        assert cname in caches, (cname, caches.keys())
+        assert caches[cname]["overall_accesses"] > 0, (cname, caches[cname])
+
+    # 2. Reject split cache on 1-port initiator and write_through policy
+    for bad_name, bad_cache in (
+        ("bad-wt", {"initiators": {"npu": {"l1": {"size": "32KiB", "write_policy": "write_through"}}}}),
+        ("bad-split", {"initiators": {"npu": {"structure": "split", "l1i": {"size": "32KiB"}, "l1d": {"size": "32KiB"}}}}),
+    ):
+        cfg = {"memory": "simple", "num_blocks": 2, "caches": bad_cache}
+        cfg_path = root / f"{bad_name}.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        res = run(gem5, root, bad_name, "--config", str(cfg_path), expect_success=False)
+        assert res.returncode == 2, (bad_name, res.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gem5", type=pathlib.Path, required=True)
@@ -412,6 +436,7 @@ def main():
         check_chiplet_naive(args.gem5, root)
         check_slm_inference(args.gem5, root)
         check_unified_scheduler(args.gem5, root)
+        check_custom_caches(args.gem5, root)
 
 
 if __name__ == "__main__":

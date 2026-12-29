@@ -46,6 +46,12 @@ from m5.objects import (
 )
 from m5.util.convert import toMemorySize
 
+from caches import (
+    attach_initiator_cache,
+    attach_shared_caches,
+    collect_cache_metrics,
+    normalize_caches_config,
+)
 from experiment_config import apply_manifest, load_manifest, resolved_manifest
 from interconnects import (
     CreditBasedChipletInterconnect,
@@ -157,6 +163,8 @@ def arguments():
     args = parser.parse_args()
     args.initiator_configs = {}
     args.interconnect_options = {}
+    args.caches_config = None
+    args.instantiated_caches = []
     args.config_manifest = {}
     args.slm_options = {}
     args.resolved_slm_meta = None
@@ -409,6 +417,8 @@ def validate(args):
         )
 
     memory_size = toMemorySize(args.mem_size)
+    if getattr(args, "caches_config", None) is not None:
+        args.caches_config = normalize_caches_config(args.caches_config, ROLES)
     profiles = profiles_for_args(args)
     scheduled_roles = [r for r in profiles if _uses_schedule_engine(args, r)]
     scheduled_windows = (
@@ -671,9 +681,33 @@ def build_system(args):
             init_kwargs["coordinator"] = coordinator
         setattr(system, name, cls(**init_kwargs))
 
-    if args.connection == "direct":
+    port_map = {name: (getattr(system, name).port,) for name in enabled}
+    created_caches = []
+    caches_cfg = getattr(args, "caches_config", None)
+    if caches_cfg:
+        shared_members = {
+            m for sh in caches_cfg["shared"].values() for m in sh["initiators"]
+        }
         for name in enabled:
-            getattr(system, name).port = target.upstream_port
+            priv_spec = caches_cfg["initiators"].get(name)
+            if priv_spec is not None:
+                ds_ports, cnames = attach_initiator_cache(
+                    system, name, port_map[name], priv_spec, args.cache_line_size,
+                    add_poc=(name not in shared_members),
+                )
+                port_map[name] = ds_ports
+                created_caches.extend(cnames)
+        upstream_ports, sh_names = attach_shared_caches(
+            system, port_map, caches_cfg["shared"], args.cache_line_size
+        )
+        created_caches.extend(sh_names)
+    else:
+        upstream_ports = [p for name in enabled for p in port_map[name]]
+    args.instantiated_caches = created_caches
+
+    if args.connection == "direct":
+        for port in upstream_ports:
+            port = target.upstream_port
         interconnect = None
     elif args.connection == "xbar":
         options = args.interconnect_options
@@ -684,8 +718,8 @@ def build_system(args):
             response_latency=int(options.get("response_latency", 1)),
         )
         interconnect.build(system)
-        for name in enabled:
-            getattr(system, name).port = interconnect.xbar.cpu_side_ports
+        for port in upstream_ports:
+            interconnect.xbar.cpu_side_ports = port
         interconnect.connect_downstream(target.upstream_port)
     elif args.connection == "chiplet_naive":
         options = args.interconnect_options
@@ -701,8 +735,8 @@ def build_system(args):
             flow_control=options.get("flow_control", "none"),
         )
         interconnect.build(system)
-        for name in enabled:
-            getattr(system, name).port = interconnect.cpu_side_ports
+        for port in upstream_ports:
+            interconnect.die0_xbar.cpu_side_ports = port
         interconnect.connect_downstream(target.upstream_port)
     else:
         options = args.interconnect_options
@@ -715,8 +749,8 @@ def build_system(args):
             buffer_depth=int(options.get("buffer_depth", 8)),
         )
         interconnect.build(system)
-        for name in enabled:
-            getattr(system, name).port = interconnect.cpu_side_ports
+        for port in upstream_ports:
+            interconnect.xbar.cpu_side_ports = port
         interconnect.connect_downstream(target.upstream_port)
     return system, memory_settings, target, profiles, enabled, interconnect
 
@@ -773,6 +807,11 @@ def main():
               "exit_reason": "all agents completed",
               "phases": ["WARMUP", "MEASURED_TRAFFIC", "DRAIN",
                          "VERIFICATION", "DONE"]}
+    cache_names = list(getattr(args, "instantiated_caches", []) or [])
+    if interconnect and isinstance(getattr(interconnect, "metadata", None), dict):
+        cache_names.extend(interconnect.metadata.get("caches", []))
+    if cache_names:
+        result["caches"] = collect_cache_metrics(stats_path, cache_names)
     for name in enabled:
         output_dir = getattr(m5.options, "outdir", os.getcwd())
         summary_path = ((args.summary if os.path.isabs(args.summary) else
@@ -818,6 +857,11 @@ def main():
     metrics["interval"]["start_tick"] = 0
     metrics["interval"]["end_tick"] = elapsed
     metrics["interval"]["elapsed_ticks"] = elapsed
+    cache_names = list(getattr(args, "instantiated_caches", []) or [])
+    if interconnect and isinstance(getattr(interconnect, "metadata", None), dict):
+        cache_names.extend(interconnect.metadata.get("caches", []))
+    if cache_names:
+        result["caches"] = collect_cache_metrics(stats_path, cache_names)
     output_dir = getattr(m5.options, "outdir", os.getcwd())
     metrics_json = args.metrics_json if os.path.isabs(args.metrics_json) else os.path.join(output_dir, args.metrics_json)
     metrics_csv = args.metrics_csv if os.path.isabs(args.metrics_csv) else os.path.join(output_dir, args.metrics_csv)

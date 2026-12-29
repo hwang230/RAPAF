@@ -42,6 +42,7 @@ SOURCE_FILES = [SIM, HERE / "src/experiments/heterogeneous_architecture/experime
                 HERE / "src/experiments/heterogeneous_architecture/workloads.py",
                 HERE / "src/experiments/heterogeneous_architecture/slm_workloads.py",
                 HERE / "src/experiments/heterogeneous_architecture/scheduler.py",
+                HERE / "src/experiments/heterogeneous_architecture/caches.py",
                 HERE / "src/experiments/heterogeneous_architecture/metrics.py",
                 HERE / "src/experiments/heterogeneous_architecture/qos_contracts.py",
                 HERE / "src/experiments/heterogeneous_architecture/system_builder.py",

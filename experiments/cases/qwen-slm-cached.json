@@ -1,0 +1,88 @@
+{
+  "architecture": "chiplet_naive",
+  "configuration": "config_a",
+  "connection": "chiplet_naive",
+  "memory": "ddr4",
+  "mem_size": "64MiB",
+  "sys_clock": "1GHz",
+  "cache_line_size": 64,
+  "timeout": "50ms",
+  "num_blocks": 8,
+  "workload": {
+    "type": "ai_inference",
+    "model": "qwen2.5-0.5b",
+    "phase": "prefill_decode",
+    "precision": "int4",
+    "prompt_len": 64,
+    "decode_tokens": 4,
+    "num_layers": 1,
+    "scale_factor": 0.05,
+    "verify_mode": "sampled"
+  },
+  "initiators": {
+    "dsp": {},
+    "npu": {
+      "max_outstanding": 16,
+      "request_spacing": "1ns"
+    },
+    "mcu": {}
+  },
+  "caches": {
+    "initiators": {
+      "npu": {
+        "structure": "unified",
+        "l1": {
+          "size": "64KiB",
+          "assoc": 4,
+          "write_policy": "write_back",
+          "allocate_policy": "no_write_allocate",
+          "clusivity": "mostly_incl",
+          "replacement_policy": "lru",
+          "mshrs": 16
+        },
+        "l2": {
+          "size": "512KiB",
+          "assoc": 8,
+          "write_policy": "write_back",
+          "allocate_policy": "write_allocate",
+          "clusivity": "mostly_excl",
+          "replacement_policy": "brrip",
+          "mshrs": 32
+        }
+      },
+      "dsp": {
+        "structure": "unified",
+        "l1": {
+          "size": "32KiB",
+          "assoc": 4,
+          "write_policy": "write_back",
+          "allocate_policy": "write_allocate",
+          "replacement_policy": "fifo"
+        }
+      }
+    },
+    "shared": {
+      "ai_rt_llc": {
+        "initiators": ["npu", "dsp"],
+        "size": "1MiB",
+        "assoc": 16,
+        "clusivity": "mostly_incl",
+        "write_policy": "write_back",
+        "allocate_policy": "write_allocate",
+        "replacement_policy": "tree_plru",
+        "mshrs": 32
+      }
+    }
+  },
+  "interconnect": {
+    "width": 16,
+    "frontend_latency": 1,
+    "forward_latency": 1,
+    "response_latency": 1,
+    "link_delay": "5ns",
+    "link_bandwidth": "16GiB/s",
+    "req_queue_size": 16,
+    "resp_queue_size": 16,
+    "flow_control": "none"
+  }
+}

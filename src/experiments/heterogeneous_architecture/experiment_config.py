@@ -68,6 +68,7 @@ def apply_manifest(args, manifest):
     if not isinstance(interconnect, dict):
         raise ValueError("interconnect must be a JSON object")
     args.interconnect_options = dict(interconnect)
+    args.caches_config = manifest.get("caches")
 
     if "workload" in manifest:
         workload = manifest["workload"]
@@ -165,6 +166,8 @@ def resolved_manifest(args, profiles):
     result["connection"] = args.connection
     result["mem_size"] = args.mem_size
     result["interconnect"] = dict(getattr(args, "interconnect_options", {}))
+    if getattr(args, "caches_config", None):
+        result["caches"] = args.caches_config
     result["experiment"] = {
         "num_blocks": args.num_blocks,
         "cache_line_size": args.cache_line_size,
