@@ -182,6 +182,7 @@ Any initiator (`config_a` or `custom` multi-chiplet) can optionally attach priva
   - `clusivity`: `"mostly_incl"` or `"mostly_excl"` (with automatic or explicit `writeback_clean`).
   - `replacement_policy`: `"lru"`, `"fifo"`, `"random"`, `"tree_plru"`, `"brrip"`, `"lfu"`.
 - **Example manifest:** `experiments/cases/qwen-slm-cached.json` (NPU private L1 no-write-allocate + exclusive L2 BRRIP, DSP private L1 FIFO, shared 1 MiB TreePLRU LLC for NPU+DSP, uncached MCU).
+- **Empirical studies & Pareto analysis:** See [docs/cache-studies.md](../cache-studies.md) (reproducible via `python3 tools/run_cache_study.py --gem5 ../gem5/build/Garnet_standalone/gem5.opt`) for cached vs. uncached Config A benchmarks, warm-vs-cold start comparisons, Qwen2.5-0.5B/Qwen3-0.6B cache sizing, and Pareto-optimal operating points.
 - **Stats:** Native gem5 cache counters (`overall_hits`, `overall_misses`, `overall_miss_rate`, `overall_avg_miss_latency_ticks`, `writebacks`, `replacements`) are automatically collected into `memory_metrics.json["caches"]`.
 
 ---

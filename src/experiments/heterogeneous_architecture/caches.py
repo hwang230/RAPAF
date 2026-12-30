@@ -10,7 +10,10 @@ L2/LLC connecting a chosen subset of initiators), and configurable:
   - structure: 'unified' | 'split'
 
 Safe to import without gem5 ``m5`` modules; ``m5.objects`` is imported lazily
-only inside instantiation functions.
+only inside instantiation functions. Empirical cache architecture benchmarks,
+warm-vs-cold start studies, Qwen sizing, and Pareto-optimal operating points
+are documented in ``docs/cache-studies.md`` (reproducible via
+``tools/run_cache_study.py``).
 """
 
 import os
