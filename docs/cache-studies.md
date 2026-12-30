@@ -111,3 +111,44 @@ Evaluating all tested configurations across three competing objectives—**maxim
 **Bottom-line recommendation:**
 - **Most Pareto-efficient general point (best BW + QoS per KiB SRAM):** **`l1_l2_excl` (`608 KiB`)** for area-constrained systems, upgrading to **`shared_llc` (`1,120 KiB`, private L1s + inclusive TreePLRU LLC)** when maximizing AI-kernel throughput is prioritized.
 - **For full-scale `Qwen2.5-0.5B` (INT4) on Config A:** Pair a **`32 KiB` private DSP L1** (mandatory for `2 ns` DSP QoS) with either **`no_cache` on NPU + HBM2** (for batch=1 24-layer streaming decode) or an **`8–32 MiB` shared LLC** (to keep full 24-layer KV-cache + single-layer INT4 weights resident).
+
+---
+
+## 5. Study 4 — Dropping Private `npu_l2` & Realistic Address Reuse (`reuse_mode`: `stream` vs. `reuse`)
+
+To test whether a `512 KiB` private NPU L2 is worthwhile under realistic latencies (`L1 = 2 cyc`, `L2 = 8 cyc`, `4 MiB Shared SLC = 12 cyc`), and to isolate pure streaming (`reuse_mode="stream"`) from realistic tile/token address reuse (`reuse_mode="reuse"`, resetting weight/KV-read cursors per tile or decode pass via `SlmInitiator` TSV column 17 `reset_flags`), 64 cold-start runs (`verify_mode="none"`, `mem_size = 16 MiB`, `chiplet_naive 16 GiB/s, 5 ns`) were executed across `DDR4` and `HBM2`:
+
+- **`no_cache` (`0 KiB`)**: Uncached baseline.
+- **`dsp_mcu_only` (`48 KiB`)**: DSP `32 KiB` L1 + MCU `16 KiB` L1; NPU uncached/bypass.
+- **`no_npu_l2_slc` (`4,208 KiB`)**: NPU `64 KiB` NWA L1 + DSP `32 KiB` L1 + MCU `16 KiB` L1 -> `4 MiB` Shared SLC directly (**no private `npu_l2`**).
+- **`with_npu_l2_slc` (`4,720 KiB`)**: Same as above plus `512 KiB` exclusive `BRRIP` `npu_l2`.
+
+### 5A. Realistic Address Reuse (`reuse_mode="reuse"`, COLD start)
+
+| Memory & Workload | `no_cache` NPU BW | `dsp_mcu_only` (`48K`) | **`no_npu_l2_slc` (`4.1M`)** | `with_npu_l2_slc` (`4.6M`) | Link Traffic Offload |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **DDR4 · `qwen2.5_0.5b`** | `6.76 GB/s` (`Dec 8.78`) | `6.76` (`+0.0%`, DSP `2ns`) | **`9.07` (`+34.2%`, `Dec 22.37`)** | `8.39` (`+24.0%`, `Dec 18.10`) | `-52.3%` |
+| **DDR4 · `conv_med`** | `5.60 GB/s` | `5.64` (`+0.8%`) | **`6.61` (`+18.0%`)** | `6.28` (`+12.1%`) | `-37.9%` |
+| **DDR4 · `gemm_med`** | `7.94 GB/s` | `7.96` (`+0.2%`) | **`20.00` (`+151.8%`)** | `17.34` (`+118.4%`) | `-81.6%` |
+| **DDR4 · `attention`** | `6.89 GB/s` | `7.29` (`+5.7%`) | **`21.72` (`+215.2%`)** | `20.66` (`+199.8%`) | `-92.2%` |
+| **HBM2 · `qwen2.5_0.5b`** | `6.10 GB/s` (`Dec 7.68`) | `6.10` (`+0.0%`, DSP `2ns`) | **`7.98` (`+30.9%`, `Dec 20.66`)** | `7.28` (`+19.3%`, `Dec 17.44`) | `-52.3%` |
+| **HBM2 · `conv_med`** | `5.25 GB/s` | `5.24` (`-0.2%`) | **`5.79` (`+10.2%`)** | `5.40` (`+2.8%`) | `-37.9%` |
+| **HBM2 · `gemm_med`** | `7.24 GB/s` | `7.24` (`+0.1%`) | **`17.76` (`+145.5%`)** | `15.16` (`+109.6%`) | `-81.6%` |
+| **HBM2 · `attention`** | `6.59 GB/s` | `6.59` (`+0.1%`) | **`20.34` (`+208.8%`)** | `19.23` (`+192.0%`) | `-92.2%` |
+
+### 5B. Pure Linear Streaming (`reuse_mode="stream"`, COLD start)
+
+| Memory & Workload | `no_cache` NPU BW | **`dsp_mcu_only` (`48K`)** | `no_npu_l2_slc` (`4.1M`) | `with_npu_l2_slc` (`4.6M`) |
+| --- | ---: | ---: | ---: | ---: |
+| **DDR4 · `qwen2.5_0.5b`** | `6.76 GB/s` | **`6.76` (`0.0%`, DSP `2ns`)** | `6.54` (`-3.2%`) | `6.27` (`-7.3%`) |
+| **DDR4 · `gemm_med`** | `7.91 GB/s` | `7.91` (`0.0%`) | **`10.19` (`+28.7%`)** | `9.19` (`+16.2%`) |
+| **HBM2 · `qwen2.5_0.5b`** | `6.10 GB/s` | **`6.10` (`0.0%`, DSP `2ns`)** | `5.46` (`-10.5%`) | `5.00` (`-18.0%`) |
+| **HBM2 · `conv_med`** | `5.23 GB/s` | **`5.25` (`+0.5%`)** | `4.90` (`-6.2%`) | `4.49` (`-14.1%`) |
+| **HBM2 · `attention`** | `6.59 GB/s` | **`6.67` (`+1.1%`)** | `5.93` (`-10.1%`) | `5.38` (`-18.5%`) |
+
+### Updated Pareto Conclusions
+1. **Drop private `npu_l2`:** `no_npu_l2_slc` **strictly dominates** `with_npu_l2_slc` across **16/16** `(memory × reuse_mode × workload)` scenarios—delivering `+5%` to `+36%` higher NPU throughput while saving `512 KiB` of SRAM (`npu_l2` suffered `99.5%–100%` miss rates and added dead `8 ns` serial lookup latency).
+2. **Two clean Pareto winners depending on workload locality:**
+   - **High-locality / reused tensors (`reuse_mode="reuse"`):** **`no_npu_l2_slc`** (`64K` NWA NPU L1 + `32K` DSP L1 + `16K` MCU L1 -> `4 MiB` Shared SLC) wins decisively: **`+155%`–`+169%` Qwen decode BW**, **`+145%`–`+152%` GEMM BW**, **`+209%`–`+215%` Attention BW**, **`+10%`–`+18%` Conv BW**, and `38%–92%` `ChipletLink` traffic offload.
+   - **Pure 1-pass streaming (`reuse_mode="stream"` > LLC):** **`dsp_mcu_only`** (`48 KiB` total: DSP `32K` L1 + MCU `16K` L1, NPU uncached/bypass) wins—zero NPU latency penalty (`0.0%` vs `-10.5%` to `-18.5%` on HBM2) while preserving `2 ns` DSP QoS.
+

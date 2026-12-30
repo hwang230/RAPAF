@@ -845,6 +845,7 @@ class ScheduleInitiatorAdapter(ComponentAdapter):
         "profile_role",
         "request_size",
         "request_spacing",
+        "reuse_mode",
         "role",
         "traffic_class",
         "verify_mode",
@@ -919,6 +920,10 @@ class ScheduleInitiatorAdapter(ComponentAdapter):
         if not isinstance(auto_address, bool):
             raise ValueError(f"{label}: auto_address must be a boolean")
 
+        reuse_mode = spec.get("reuse_mode", workload.get("reuse_mode", "stream"))
+        if reuse_mode not in ("stream", "reuse"):
+            raise ValueError(f"{label}: reuse_mode must be 'stream' or 'reuse', got {reuse_mode!r}")
+
         normalized = {
             "role": self.kind,
             "profile_role": profile_role,
@@ -928,6 +933,7 @@ class ScheduleInitiatorAdapter(ComponentAdapter):
             "request_size": request_size,
             "window_bytes": window_bytes,
             "verify_mode": verify_mode,
+            "reuse_mode": reuse_mode,
             "payload_seed": int(spec.get("payload_seed", 0x51)),
             "auto_address": auto_address,
             "schedule_summary": dict(schedule["summary"]),
@@ -1040,6 +1046,7 @@ class ScheduleInitiatorAdapter(ComponentAdapter):
             tsv_path,
             max_outstanding_override=mo_override,
             request_spacing_ns_override=rs_override,
+            reuse_mode=spec.get("reuse_mode", "stream"),
         )
         resolved_summary = os.path.abspath(
             summary_path

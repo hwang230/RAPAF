@@ -23,6 +23,12 @@ from slm_workloads import (
 
 SCHEDULE_SCHEMA_VERSION = SLM_SCHEMA_VERSION
 SCHEDULE_ENGINES = ("auto", "legacy", "schedule")
+REUSE_MODES = ("stream", "reuse")
+# Reset bitmask for C++ SlmInitiator column 17 (reset_flags)
+RESET_WEIGHT = 0x1
+RESET_ACT = 0x2
+RESET_KV_READ = 0x4
+RESET_OUTPUT = 0x8
 
 _LATENCY_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ps|ns|us|ms|s)\s*$", re.IGNORECASE)
 _UNIT_TO_NS = {
@@ -72,6 +78,7 @@ def _finalize_schedule(ops, *, source, model_meta, inference_meta):
     for idx, op in enumerate(ops):
         op["op_id"] = idx
         op.setdefault("idle_gap_ns", 0)
+        op.setdefault("reset_flags", 0)
     total_reads = sum(
         op["weight_reads"] + op["activation_reads"] + op["kv_reads"] for op in ops
     )
@@ -395,32 +402,76 @@ def compute_initiator_windows(
     }
 
 
+def apply_reuse_mode(schedule, reuse_mode="stream"):
+    """Apply address reuse reset flags to a schedule dict.
+
+    - ``stream`` (default): monotonic cursor advancement across windows (legacy behavior).
+    - ``reuse``: resets weight & KV-read cursors on repeating tiles/tokens so caches
+      observe realistic temporal locality (shared weights across tiles and across
+      autoregressive decode tokens; shared K/V sequence across attention tiles).
+    """
+    if reuse_mode not in REUSE_MODES:
+        raise ValueError(
+            f"unsupported reuse_mode {reuse_mode!r} (expected one of: {', '.join(REUSE_MODES)})"
+        )
+    if reuse_mode == "stream":
+        return schedule
+    updated = json.loads(json.dumps(schedule))
+    ops = updated["ops"]
+    prev_step = None
+    prev_phase = None
+    for idx, op in enumerate(ops):
+        flags = int(op.get("reset_flags", 0))
+        op_name = op.get("op_name", "")
+        if op_name in ("convolution", "gemm", "attention", "rnn"):
+            # Each output tile reloads filter weights / B-matrix / K,V sequence.
+            flags |= RESET_WEIGHT | RESET_KV_READ
+        elif op_name in ("dsp_block", "mcu_control", "npu_stream"):
+            # Periodic DSP/MCU blocks revisit their hot working buffer.
+            flags |= RESET_ACT
+        else:
+            # SLM transformer pass: reset weight/KV cursors at each new prefill/decode step.
+            step = op.get("step", 0)
+            phase = op.get("phase", "")
+            if idx == 0 or step != prev_step or phase != prev_phase:
+                flags |= RESET_WEIGHT | RESET_KV_READ
+            prev_step = step
+            prev_phase = phase
+        op["reset_flags"] = flags
+    updated.setdefault("inference", {})["reuse_mode"] = reuse_mode
+    return updated
+
+
 def write_schedule_tsv(
     schedule,
     output_path,
     *,
     max_outstanding_override=None,
     request_spacing_ns_override=None,
+    reuse_mode=None,
 ):
-    """Write canonical 16-column ``schedule_v1`` TSV for C++ ``SlmInitiator``."""
+    """Write canonical 17-column ``schedule_v1`` TSV for C++ ``SlmInitiator``."""
     validate_schedule(schedule)
+    if reuse_mode is not None:
+        schedule = apply_reuse_mode(schedule, reuse_mode)
     path = pathlib.Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     header = (
         "op_id\tphase\tlayer\tstep\top_name\tweight_reads\tactivation_reads\t"
         "kv_reads\toutput_writes\tkv_writes\tcompute_delay_ns\trequest_size\t"
-        "stride\tmax_outstanding\trequest_spacing_ns\tidle_gap_ns\n"
+        "stride\tmax_outstanding\trequest_spacing_ns\tidle_gap_ns\treset_flags\n"
     )
     lines = [header]
     for op in schedule["ops"]:
         mo = max_outstanding_override if max_outstanding_override is not None else op["max_outstanding"]
         rs = request_spacing_ns_override if request_spacing_ns_override is not None else op["request_spacing_ns"]
         idle = int(op.get("idle_gap_ns", 0))
+        rflags = int(op.get("reset_flags", 0))
         lines.append(
             f"{op['op_id']}\t{op['phase']}\t{op['layer']}\t{op['step']}\t{op['op_name']}\t"
             f"{op['weight_reads']}\t{op['activation_reads']}\t{op['kv_reads']}\t"
             f"{op['output_writes']}\t{op['kv_writes']}\t{op['compute_delay_ns']}\t"
-            f"{op['request_size']}\t{op['stride']}\t{int(mo)}\t{int(rs)}\t{idle}\n"
+            f"{op['request_size']}\t{op['stride']}\t{int(mo)}\t{int(rs)}\t{idle}\t{rflags}\n"
         )
     path.write_text("".join(lines), encoding="utf-8")
     return path

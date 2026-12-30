@@ -66,15 +66,31 @@ class TestUnifiedScheduler(unittest.TestCase):
         finally:
             SCHEDULE_BUILDERS.pop("unit_test_plugin", None)
 
-    def test_16_column_tsv_serialization(self):
+    def test_17_column_tsv_serialization_and_reuse_mode(self):
         sched = resolve_schedule({"type": "synthetic", "num_blocks": 2}, role="dsp")
         with tempfile.TemporaryDirectory() as tmp:
             tsv = write_schedule_tsv(sched, pathlib.Path(tmp) / "dsp_ops.tsv")
             lines = tsv.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 3)
-            self.assertEqual(len(lines[0].split("\t")), 16)
+            self.assertEqual(len(lines[0].split("\t")), 17)
             self.assertEqual(lines[1].split("\t")[15], "1000")
             self.assertEqual(lines[2].split("\t")[15], "0")
+            self.assertEqual(lines[1].split("\t")[16], "0")
+
+            conv = resolve_schedule({"type": "ai_kernel", "kernel": "convolution", "num_blocks": 2}, role="npu")
+            tsv_r = write_schedule_tsv(conv, pathlib.Path(tmp) / "conv_reuse.tsv", reuse_mode="reuse")
+            rlines = tsv_r.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(rlines[1].split("\t")[16], "5")
+            self.assertEqual(rlines[2].split("\t")[16], "5")
+
+            qwen = resolve_schedule({
+                "type": "ai_inference", "model": "qwen2.5-0.5b", "phase": "prefill_decode",
+                "prompt_len": 32, "decode_tokens": 2, "num_layers": 1, "scale_factor": 0.05,
+            })
+            tsv_q = write_schedule_tsv(qwen, pathlib.Path(tmp) / "qwen_reuse.tsv", reuse_mode="reuse")
+            qlines = tsv_q.read_text(encoding="utf-8").splitlines()[1:]
+            # Step starts (op 0 prefill, op 4 decode0, op 8 decode1) get reset_flags=5; inner ops stay 0.
+            self.assertEqual([int(row.split("\t")[16]) for row in qlines], [5, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0, 0])
 
     def test_custom_multichiplet_slm_manifest_normalization(self):
         manifest_path = REPO_ROOT / "experiments" / "cases" / "custom-multichiplet-slm.json"

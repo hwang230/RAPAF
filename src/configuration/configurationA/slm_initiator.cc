@@ -188,6 +188,7 @@ SlmInitiator::loadSchedule()
         uint64_t computeNs = 0;
         uint64_t spacingNs = 0;
         uint64_t idleNs = 0;
+        unsigned resetFlags = 0;
         panic_if(!(ss >> op.opId >> op.phase >> op.layer >> op.step >> op.opName
                       >> op.weightReads >> op.actReads >> op.kvReads
                       >> op.outputWrites >> op.kvWrites >> computeNs
@@ -196,9 +197,12 @@ SlmInitiator::loadSchedule()
                  "%s malformed schedule row: %s", name(), line);
         if (!(ss >> idleNs))
             idleNs = 0;
+        if (!(ss >> resetFlags))
+            resetFlags = 0;
         op.computeDelay = computeNs * ticksPerNs;
         op.requestSpacing = std::max<Tick>(1, spacingNs * ticksPerNs);
         op.idleGap = idleNs * ticksPerNs;
+        op.resetFlags = resetFlags;
         ops.push_back(op);
     }
     panic_if(ops.empty(), "%s loaded empty schedule from %s", name(), schedulePath);
@@ -434,6 +438,12 @@ SlmInitiator::makePending()
 
       case Phase::OpReadBurst: {
         const OpSpec &op = ops[currentOpIndex];
+        if (opReadIssued == 0 && opReadCompleted == 0 && pendingPacket == nullptr) {
+            if (op.resetFlags & 0x1u) weightCursor = 0;
+            if (op.resetFlags & 0x2u) actCursor = 0;
+            if (op.resetFlags & 0x4u) kvReadCursor = 0;
+            if (op.resetFlags & 0x8u) outputCursor = 0;
+        }
         if (opReadIssued == op.totalReads()) {
             phase = Phase::OpWaitReads;
             return false;

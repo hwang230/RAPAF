@@ -45,6 +45,9 @@ Initialize (bounded) ->
   - `sampled` *(default)*: Initializes a fixed 64-request sentinel in each read window (`64 × 3 = 192` init writes) and verifies up to 64 output lines at the end. Proves end-to-end transport integrity while avoiding multi-second full-weight initialization overhead (`~1.9x` faster grid searches than legacy full-init).
   - `none`: Skips `Initialize` and `Verify` completely (fastest pure-timing mode).
   - `final`: Full initialization and verification of every slot in the physical windows.
+- **Address Reuse Modes (`reuse_mode`, TSV column 17 `reset_flags`):**
+  - `stream` *(default)*: Monotonic cursor advancement across windows (backward-compatible linear streaming).
+  - `reuse`: Resets weight & KV-read cursors per tile (`convolution`, `gemm`, `attention`, `rnn`) or per prefill/decode pass (`ai_inference`) so caches observe realistic temporal locality.
 - **Telemetry:** Emits the same top-level schema as `SyntheticInitiatorBase` (`requests`, `payload`, `latency_ticks` with `mean`/`max`/`p50`/`p95`/`p99`, `measurement`, `verification_passed`) plus `phases_breakdown` (e.g., `prefill` vs. `decode`) and `op_breakdown` (e.g., `qkv_proj`, `gqa_attn`, `o_proj`, `swiglu_mlp`, `lm_head`).
 
 ---

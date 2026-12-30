@@ -79,6 +79,7 @@ class SlmInitiator : public ClockedObject
         unsigned maxOutstanding = 16;
         Tick requestSpacing = 0;
         Tick idleGap = 0;
+        unsigned resetFlags = 0;
 
         uint64_t totalReads() const
         {

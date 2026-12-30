@@ -67,6 +67,7 @@ from memory_targets import (
 )
 from metrics import MemoryMetricBundle, write_metric_outputs
 from scheduler import (
+    REUSE_MODES,
     SCHEDULE_ENGINES,
     compute_initiator_windows,
     parse_latency_to_ns,
@@ -155,6 +156,8 @@ def arguments():
     parser.add_argument("--slm-include-lm-head", action="store_true")
     parser.add_argument("--slm-scale-factor", type=float, default=1.0)
     parser.add_argument("--verify-mode", choices=SLM_VERIFY_MODES, default="sampled")
+    parser.add_argument("--reuse-mode", choices=REUSE_MODES, default="stream",
+                        help="Address reuse mode for unified scheduler: stream or reuse")
     parser.add_argument("--engine", choices=SCHEDULE_ENGINES, default="auto",
                         help="Initiator engine: auto, legacy, or unified schedule")
     parser.add_argument("--configuration", choices=CONFIGURATIONS,
@@ -598,11 +601,18 @@ def build_system(args):
                 if "request_spacing" in role_options else None
             )
             tsv_path = os.path.abspath(os.path.join(summary_dir, f"{name}_ops.tsv"))
+            reuse_mode = role_options.get(
+                "reuse_mode",
+                (getattr(args, "slm_options", {}) or {}).get(
+                    "reuse_mode", getattr(args, "reuse_mode", "stream")
+                ),
+            )
             write_schedule_tsv(
                 schedule,
                 tsv_path,
                 max_outstanding_override=mo_override,
                 request_spacing_ns_override=rs_override,
+                reuse_mode=reuse_mode,
             )
             summary_dest = os.path.abspath(
                 (args.summary if os.path.isabs(args.summary) else

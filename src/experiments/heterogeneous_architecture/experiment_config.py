@@ -9,6 +9,7 @@ SCALAR_FIELDS = {
     "memory", "connection", "mem_size", "simple_latency",
     "simple_bandwidth", "sys_clock", "cache_line_size", "timeout",
     "summary", "metrics_json", "metrics_csv", "num_blocks", "engine",
+    "reuse_mode",
 }
 
 
