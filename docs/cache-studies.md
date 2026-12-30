@@ -152,3 +152,34 @@ To test whether a `512 KiB` private NPU L2 is worthwhile under realistic latenci
    - **High-locality / reused tensors (`reuse_mode="reuse"`):** **`no_npu_l2_slc`** (`64K` NWA NPU L1 + `32K` DSP L1 + `16K` MCU L1 -> `4 MiB` Shared SLC) wins decisively: **`+155%`–`+169%` Qwen decode BW**, **`+145%`–`+152%` GEMM BW**, **`+209%`–`+215%` Attention BW**, **`+10%`–`+18%` Conv BW**, and `38%–92%` `ChipletLink` traffic offload.
    - **Pure 1-pass streaming (`reuse_mode="stream"` > LLC):** **`dsp_mcu_only`** (`48 KiB` total: DSP `32K` L1 + MCU `16K` L1, NPU uncached/bypass) wins—zero NPU latency penalty (`0.0%` vs `-10.5%` to `-18.5%` on HBM2) while preserving `2 ns` DSP QoS.
 
+---
+
+## 6. Real-World Silicon Sizing & Small-Workload Optimization Guide
+
+### Typical Silicon Cache Sizes by Component
+To keep RAPAF architectural models realistic against commercial hardware:
+
+| Component | Typical Private L1 | Typical Private L2 / TCM | Shared On-Die SLC / LLC |
+| --- | --- | --- | --- |
+| **MCU** (Cortex-M / small RISC-V) | `0–32 KiB` | None (or `64–256 KiB` TCM) | Usually bypasses or shares SoC SLC |
+| **DSP** (Hexagon / Tensilica) | `32–64 KiB` | `256 KiB – 1 MiB` (VTCM up to `2–4 MiB`) | Shares SoC SLC |
+| **CPU Core** (Embedded vs. Server) | `32–64 KiB` split `L1I`+`L1D` | `128–512 KiB` (edge) / `1–2 MiB` (server) | `4–32 MiB` (mobile/edge) / `32–256 MiB` (server) |
+| **NPU / AI Accelerator** | `32–64 KiB` (or scratchpad) | Often **omitted** as tag-checked L2 (`512 KiB–4 MiB` software SRAM instead) | `4–32 MiB` shared die-level SLC (datacenter GPUs: `50 MiB` shared L2) |
+
+### Best Options for Smaller Workloads (`< 64 KiB` to `~512 KiB`)
+For short bursts and small working sets (`Synthetic`, `DSP`/`MCU`, `Attention`, `Conv`/`GEMM small`), round-trip latency and cold compulsory misses dominate over peak memory bandwidth:
+
+1. **Prefer a Flat 1-Level Cache Over Multi-Level Stacks:**
+   - **Working set `<= 64 KiB` (`Synthetic`, `DSP`, `MCU`, `Attention` tiles):** Attach a **1-level private L1 only** (`32–64 KiB`, `1–2 cyc`, `LRU`/`FIFO`) with no L2 or SLC. On `Synthetic`, 1-level `l1_wa_lru` achieved **`31.91 GB/s` (`2.0 ns`)**, outperforming deeper stacks (`shared_llc`: `25.01 GB/s`, `9.0 ns`; `l1_l2_excl`: `18.50 GB/s`, `45.1 ns`).
+   - **Working set `128–512 KiB` (`GEMM`/`Conv small`):** Use a single `512 KiB–1 MiB` cache (`4–8 cyc`, `TreePLRU`) rather than a 3-level hierarchy that accumulates serial miss latency.
+2. **Use `write_allocate` (Not `no_write_allocate`):**
+   - `no_write_allocate` is beneficial for large streaming writes that would evict hot weights, but penalizes small workloads with read-after-write or producer-consumer reuse (`Synthetic`: `31.91 GB/s` with `write_allocate` vs. `9.44 GB/s` with `no_write_allocate`).
+3. **Latency-First Interconnect, Concurrency, and Memory Selection:**
+   - Keep `link_delay` low (`1–2 ns`) or co-locate small latency-sensitive initiators on `memory_chiplet` (`0` hops in `system_builder.py`).
+   - Use modest queues (`req_queue_size = resp_queue_size = 4`) and moderate concurrency (`max_outstanding = 4–8`) to protect DSP/MCU tail latency without starving short bursts.
+   - For `< 10 us` bursts, on-die SRAM (`SimpleMemory`) or on-die L1/SLC (`2–12 ns`) outperforms DRAM/HBM2 (`50–110 ns` row-open RTT).
+4. **Recommended Future Extensions for Small & Cold-Start Workloads:**
+   - **Hardware Prefetchers (`caches.py`):** Expose gem5's native `StridePrefetcher` and `TaggedPrefetcher` on `Cache` levels to hide first-pass cold compulsory misses on sequential kernels (`conv_med`/`attention` under `verify_mode="none"`).
+   - **Local Scratchpad / TCM (`local_memory` in `system_builder.py`):** Provide deterministic `1–2 ns` private SRAM with zero tag-lookup overhead and zero conflict misses for DSP, MCU, and pinned NPU tile buffers.
+
+
