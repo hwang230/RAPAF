@@ -160,6 +160,8 @@ def resolved_manifest(args, profiles):
                 "writes_per_block": profile.writes_per_block,
                 "num_blocks": args.initiator_configs.get(name, {}).get(
                     "num_blocks", profile.work_blocks or args.num_blocks),
+                **({"traffic_class": args.initiator_configs[name]["traffic_class"]}
+                   if "traffic_class" in args.initiator_configs.get(name, {}) else {}),
             }
             for name, profile in profiles.items()
         }

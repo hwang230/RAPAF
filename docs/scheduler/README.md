@@ -188,6 +188,13 @@ Any initiator (`config_a` or `custom` multi-chiplet) can optionally attach priva
 - **Empirical studies & Pareto analysis:** See [docs/cache-studies.md](../cache-studies.md) (reproducible via `python3 tools/run_cache_study.py --gem5 ../gem5/build/Garnet_standalone/gem5.opt`) for cached vs. uncached Config A benchmarks, warm-vs-cold start comparisons, Qwen2.5-0.5B/Qwen3-0.6B cache sizing, and Pareto-optimal operating points.
 - **Stats:** Native gem5 cache counters (`overall_hits`, `overall_misses`, `overall_miss_rate`, `overall_avg_miss_latency_ticks`, `writebacks`, `replacements`) are automatically collected into `memory_metrics.json["caches"]`.
 
+### Traffic-Class Auto QoS & Auto Caches (`qos_contracts: "auto"`, `caches: "auto"`)
+Instead of manually authoring cache specs and QoS contracts for every initiator, users can tag each initiator with a built-in `traffic_class` (`control`, `latency_sensitive`, `bandwidth_starving`, `compute_bound`, `best_effort`, or custom classes registered via `register_traffic_class()`):
+
+- `"qos_contracts": "auto"` auto-generates `class:<name>` contracts (`hard p95 <= 200 ns` for `latency_sensitive`, `hard p95 <= 300 ns` for `control`, `best_effort bandwidth >= 7.0 GB/s` for `bandwidth_starving`, `soft bandwidth >= 4.0 GB/s` for `compute_bound`).
+- `"caches": "auto"` (or `"cache": "auto"` per initiator in `system_builder.py`) auto-attaches Pareto-optimal private L1 caches (`32 KiB` FIFO for `latency_sensitive`, `16 KiB` LRU for `control`, uncached streaming bypass for `bandwidth_starving`).
+- See `experiments/cases/qwen-slm-auto-qos.json` for a complete Config A example.
+
 ---
 
 ## 6. Determinism & Legacy Parity Notes

@@ -561,8 +561,19 @@ class SyntheticInitiatorAdapter(ComponentAdapter):
         }
         if traffic_class is not None:
             normalized["traffic_class"] = traffic_class
-        if spec.get("cache") is not None:
-            normalized["cache"] = normalize_initiator_cache_spec(spec["cache"], f"{label}.cache")
+        raw_cache = spec.get("cache")
+        if raw_cache == "auto":
+            from qos_contracts import TRAFFIC_CLASS_PROFILES
+            if not traffic_class or traffic_class not in TRAFFIC_CLASS_PROFILES:
+                raise ValueError(
+                    f"{label}: cache='auto' requires a recognized traffic_class "
+                    f"(registered: {', '.join(sorted(TRAFFIC_CLASS_PROFILES))})"
+                )
+            auto_prof = TRAFFIC_CLASS_PROFILES[traffic_class].get("cache_profile")
+            if auto_prof is not None:
+                normalized["cache"] = normalize_initiator_cache_spec(auto_prof, f"{label}.cache")
+        elif raw_cache is not None:
+            normalized["cache"] = normalize_initiator_cache_spec(raw_cache, f"{label}.cache")
         return normalized
 
     def allocate_addresses(
@@ -947,10 +958,23 @@ class ScheduleInitiatorAdapter(ComponentAdapter):
             rs = spec["request_spacing"]
             parse_latency_to_ns(rs, allow_zero=False)
             normalized["request_spacing"] = rs
+        tc_val = None
         if "traffic_class" in spec and spec["traffic_class"] is not None:
-            normalized["traffic_class"] = str(spec["traffic_class"]).strip()
-        if spec.get("cache") is not None:
-            normalized["cache"] = normalize_initiator_cache_spec(spec["cache"], f"{label}.cache")
+            tc_val = str(spec["traffic_class"]).strip()
+            normalized["traffic_class"] = tc_val
+        raw_cache = spec.get("cache")
+        if raw_cache == "auto":
+            from qos_contracts import TRAFFIC_CLASS_PROFILES
+            if not tc_val or tc_val not in TRAFFIC_CLASS_PROFILES:
+                raise ValueError(
+                    f"{label}: cache='auto' requires a recognized traffic_class "
+                    f"(registered: {', '.join(sorted(TRAFFIC_CLASS_PROFILES))})"
+                )
+            auto_prof = TRAFFIC_CLASS_PROFILES[tc_val].get("cache_profile")
+            if auto_prof is not None:
+                normalized["cache"] = normalize_initiator_cache_spec(auto_prof, f"{label}.cache")
+        elif raw_cache is not None:
+            normalized["cache"] = normalize_initiator_cache_spec(raw_cache, f"{label}.cache")
         if "base_addr" in spec:
             normalized["base_addr"] = int(spec["base_addr"])
         for wk in (

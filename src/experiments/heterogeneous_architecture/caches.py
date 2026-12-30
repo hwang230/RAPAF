@@ -182,6 +182,44 @@ def normalize_initiator_cache_spec(raw, label="initiator"):
     return normalized
 
 
+def build_caches_for_traffic_classes(initiators):
+    """Auto-generate Pareto-optimal per-initiator cache specs from ``traffic_class`` tags.
+
+    Uses ``TRAFFIC_CLASS_PROFILES`` in ``qos_contracts.py``:
+      - ``latency_sensitive`` -> private 32 KiB FIFO L1 (2 ns tail-latency isolation)
+      - ``control``           -> private 16 KiB LRU L1 (1 ns control isolation)
+      - ``bandwidth_starving`` / ``compute_bound`` / ``best_effort`` -> uncached bypass
+        (zero streaming tag overhead unless explicitly configured with an SLC)
+    """
+    from qos_contracts import TRAFFIC_CLASS_PROFILES
+
+    if not isinstance(initiators, dict) or not initiators:
+        raise ValueError("caches='auto' requires a non-empty initiators mapping")
+    priv = {}
+    matched_any = False
+    for iid, cfg in initiators.items():
+        if not isinstance(cfg, dict):
+            continue
+        tc = cfg.get("traffic_class")
+        if not isinstance(tc, str) or not tc.strip():
+            continue
+        tc_clean = tc.strip()
+        profile = TRAFFIC_CLASS_PROFILES.get(tc_clean)
+        if profile is None:
+            raise ValueError(
+                f"initiator {iid!r}: unknown traffic_class {tc_clean!r} for caches='auto' "
+                f"(registered: {', '.join(sorted(TRAFFIC_CLASS_PROFILES))})"
+            )
+        matched_any = True
+        if profile.get("cache_profile") is not None:
+            priv[iid] = dict(profile["cache_profile"])
+    if not matched_any:
+        raise ValueError(
+            "caches='auto' requires at least one initiator with a 'traffic_class' field"
+        )
+    return normalize_caches_config({"initiators": priv, "shared": {}}, initiators.keys())
+
+
 def normalize_caches_config(raw_caches, valid_initiators):
     """Validate and normalize top-level ``caches`` block (private + shared caches)."""
     if raw_caches is None:

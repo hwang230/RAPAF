@@ -12,9 +12,15 @@ if str(HETERO_DIR) not in sys.path:
     sys.path.insert(0, str(HETERO_DIR))
 
 from caches import (  # noqa: E402
+    build_caches_for_traffic_classes,
     normalize_cache_level_spec,
     normalize_caches_config,
     normalize_initiator_cache_spec,
+)
+from qos_contracts import (  # noqa: E402
+    TRAFFIC_CLASS_PROFILES,
+    build_default_contracts_for_classes,
+    register_traffic_class,
 )
 from system_builder import normalize_system_spec  # noqa: E402
 
@@ -101,6 +107,30 @@ class TestCachesConfig(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "same chiplet"):
             normalize_system_spec(m)
+
+    def test_traffic_class_auto_qos_and_auto_caches(self):
+        manifest_path = REPO_ROOT / "experiments" / "cases" / "qwen-slm-auto-qos.json"
+        m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        contracts = build_default_contracts_for_classes(m["initiators"])
+        targets = {c["target"] for c in contracts}
+        self.assertEqual(targets, {"class:latency_sensitive", "class:bandwidth_starving", "class:control"})
+
+        caches = build_caches_for_traffic_classes(m["initiators"])
+        self.assertEqual(set(caches["initiators"]), {"dsp", "mcu"})
+        self.assertEqual(caches["initiators"]["dsp"]["l1"]["size"], "32KiB")
+        self.assertEqual(caches["initiators"]["mcu"]["l1"]["size"], "16KiB")
+        self.assertNotIn("npu", caches["initiators"])
+
+        register_traffic_class("custom_test_cls", {
+            "priority": 1,
+            "default_contract": {"mode": "hard", "metric": "p95_read_latency_ns", "op": "<=", "threshold": 50.0},
+            "cache_profile": None,
+        }, overwrite=True)
+        try:
+            custom_c = build_default_contracts_for_classes({"x": {"traffic_class": "custom_test_cls"}})
+            self.assertEqual(custom_c[0]["threshold"], 50.0)
+        finally:
+            TRAFFIC_CLASS_PROFILES.pop("custom_test_cls", None)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,156 @@ _LATENCY_TICK_KEYS = {
 
 _RATE_ATOL = 1e-12
 
+# Built-in traffic-class catalog: maps semantic initiator categories to default
+# QoS contract templates, runtime priority levels (0=highest, ready for future
+# ChipletLink/SHUB arbitration), and recommended cache roles.
+TRAFFIC_CLASS_PROFILES = {
+    "control": {
+        "priority": 0,
+        "description": "Low-volume control/descriptor traffic (e.g., MCU)",
+        "default_contract": {
+            "mode": "hard",
+            "metric": "p95_read_latency_ns",
+            "op": "<=",
+            "threshold": 300.0,
+            "max_violation_rate": 0.0,
+        },
+        "cache_profile": {
+            "structure": "unified",
+            "l1": {
+                "size": "16KiB",
+                "assoc": 2,
+                "tag_latency": 1,
+                "data_latency": 1,
+                "response_latency": 1,
+                "allocate_policy": "write_allocate",
+                "replacement_policy": "lru",
+                "mshrs": 4,
+            },
+        },
+    },
+    "latency_sensitive": {
+        "priority": 1,
+        "description": "Real-time / tail-latency-sensitive traffic (e.g., DSP)",
+        "default_contract": {
+            "mode": "hard",
+            "metric": "p95_read_latency_ns",
+            "op": "<=",
+            "threshold": 200.0,
+            "max_violation_rate": 0.0,
+        },
+        "cache_profile": {
+            "structure": "unified",
+            "l1": {
+                "size": "32KiB",
+                "assoc": 4,
+                "tag_latency": 2,
+                "data_latency": 2,
+                "response_latency": 2,
+                "allocate_policy": "write_allocate",
+                "replacement_policy": "fifo",
+                "mshrs": 8,
+            },
+        },
+    },
+    "bandwidth_starving": {
+        "priority": 2,
+        "description": "Throughput-bound tensor/SLM traffic (e.g., NPU decode/GEMM)",
+        "default_contract": {
+            "mode": "best_effort",
+            "metric": "bandwidth_GBps",
+            "op": ">=",
+            "threshold": 7.0,
+            "max_violation_rate": 0.0,
+        },
+        "cache_profile": None,  # Bypass small private caches by default (Pareto winner for streaming)
+    },
+    "bandwidth": {
+        "priority": 2,
+        "description": "Alias for bandwidth_starving",
+        "default_contract": {
+            "mode": "best_effort",
+            "metric": "bandwidth_GBps",
+            "op": ">=",
+            "threshold": 7.0,
+            "max_violation_rate": 0.0,
+        },
+        "cache_profile": None,
+    },
+    "compute_bound": {
+        "priority": 2,
+        "description": "Compute-heavy traffic (e.g., SLM prefill / tiled conv)",
+        "default_contract": {
+            "mode": "soft",
+            "metric": "bandwidth_GBps",
+            "op": ">=",
+            "threshold": 4.0,
+            "max_violation_rate": 0.0,
+        },
+        "cache_profile": None,
+    },
+    "best_effort": {
+        "priority": 3,
+        "description": "Low-priority background traffic",
+        "default_contract": {
+            "mode": "best_effort",
+            "metric": "p99_read_latency_ns",
+            "op": "<=",
+            "threshold": 1000.0,
+            "max_violation_rate": 0.0,
+        },
+        "cache_profile": None,
+    },
+}
+
+
+def register_traffic_class(name, profile, *, overwrite=False):
+    """Register a custom traffic-class profile for auto QoS/cache generation."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("traffic class name must be a non-empty string")
+    key = name.strip()
+    if key in TRAFFIC_CLASS_PROFILES and not overwrite:
+        raise ValueError(f"traffic class {key!r} is already registered")
+    if not isinstance(profile, dict) or "default_contract" not in profile:
+        raise ValueError("traffic class profile must be a dict containing 'default_contract'")
+    TRAFFIC_CLASS_PROFILES[key] = dict(profile)
+    return TRAFFIC_CLASS_PROFILES[key]
+
+
+def build_default_contracts_for_classes(initiators):
+    """Auto-generate validated ``class:<name>`` QoS contracts from initiator traffic_class tags."""
+    if not isinstance(initiators, dict) or not initiators:
+        raise ValueError("auto qos_contracts requires a non-empty initiators mapping")
+    seen_classes = []
+    for cfg in initiators.values():
+        if not isinstance(cfg, dict):
+            continue
+        tc = cfg.get("traffic_class")
+        if isinstance(tc, str) and tc.strip():
+            tc_clean = tc.strip()
+            if tc_clean not in seen_classes:
+                seen_classes.append(tc_clean)
+    if not seen_classes:
+        raise ValueError(
+            "qos_contracts='auto' requires at least one initiator with a 'traffic_class' field "
+            f"(built-in classes: {', '.join(sorted(TRAFFIC_CLASS_PROFILES))})"
+        )
+    contracts = []
+    for tc in seen_classes:
+        profile = TRAFFIC_CLASS_PROFILES.get(tc)
+        if profile is None:
+            raise ValueError(
+                f"unknown traffic_class {tc!r} for auto qos_contracts "
+                f"(registered: {', '.join(sorted(TRAFFIC_CLASS_PROFILES))})"
+            )
+        tmpl = dict(profile["default_contract"])
+        contracts.append({
+            "name": f"auto_{tc}_{tmpl['metric']}",
+            "target": f"class:{tc}",
+            **tmpl,
+        })
+    return validate_qos_contracts(contracts)
+
 
 def _is_finite_number(value):
     return (

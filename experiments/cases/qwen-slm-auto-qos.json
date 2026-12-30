@@ -1,0 +1,40 @@
+{
+  "architecture": "chiplet_naive",
+  "configuration": "config_a",
+  "connection": "chiplet_naive",
+  "memory": "ddr4",
+  "mem_size": "32MiB",
+  "sys_clock": "1GHz",
+  "cache_line_size": 64,
+  "timeout": "50ms",
+  "num_blocks": 8,
+  "workload": {
+    "type": "ai_inference",
+    "model": "qwen2.5-0.5b",
+    "phase": "prefill_decode",
+    "precision": "int4",
+    "prompt_len": 64,
+    "decode_tokens": 4,
+    "num_layers": 1,
+    "scale_factor": 0.05,
+    "verify_mode": "sampled"
+  },
+  "initiators": {
+    "dsp": { "traffic_class": "latency_sensitive" },
+    "npu": { "traffic_class": "bandwidth_starving", "max_outstanding": 16 },
+    "mcu": { "traffic_class": "control" }
+  },
+  "caches": "auto",
+  "qos_contracts": "auto",
+  "interconnect": {
+    "width": 16,
+    "frontend_latency": 1,
+    "forward_latency": 1,
+    "response_latency": 1,
+    "link_delay": "5ns",
+    "link_bandwidth": "16GiB/s",
+    "req_queue_size": 16,
+    "resp_queue_size": 16,
+    "flow_control": "none"
+  }
+}

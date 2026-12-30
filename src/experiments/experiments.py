@@ -26,7 +26,11 @@ if str(HETERO_DIR) not in sys.path:
 if str(HERE / "src/experiments") not in sys.path:
     sys.path.insert(0, str(HERE / "src/experiments"))
 
-from qos_contracts import evaluate_qos_contracts, validate_qos_contracts
+from qos_contracts import (
+    build_default_contracts_for_classes,
+    evaluate_qos_contracts,
+    validate_qos_contracts,
+)
 from heterogeneous_architecture.fairness import compute_fairness_metrics
 
 GEM5_ROOT = HERE.parent / "gem5"
@@ -253,6 +257,10 @@ def resolved_inputs(manifest):
             raw_contracts = result["qos_contracts"]
             if raw_contracts is None or raw_contracts == []:
                 del result["qos_contracts"]
+            elif raw_contracts == "auto":
+                result["qos_contracts"] = build_default_contracts_for_classes(
+                    result["system"]["initiators"]
+                )
             else:
                 result["qos_contracts"] = validate_qos_contracts(raw_contracts)
         return result
@@ -292,6 +300,10 @@ def resolved_inputs(manifest):
         raw_contracts = result["qos_contracts"]
         if raw_contracts is None or raw_contracts == []:
             del result["qos_contracts"]
+        elif raw_contracts == "auto":
+            result["qos_contracts"] = build_default_contracts_for_classes(
+                result.get("initiators", {})
+            )
         else:
             result["qos_contracts"] = validate_qos_contracts(raw_contracts)
     return result
@@ -784,6 +796,9 @@ def set_dotted(obj, key, value):
     if key == "qos_contracts":
         if value is None or value == []:
             obj.pop("qos_contracts", None)
+        elif value == "auto":
+            inits = obj["system"]["initiators"] if "system" in obj else obj.get("initiators", {})
+            obj["qos_contracts"] = build_default_contracts_for_classes(inits)
         else:
             obj["qos_contracts"] = validate_qos_contracts(value)
         return

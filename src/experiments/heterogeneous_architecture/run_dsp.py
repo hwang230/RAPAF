@@ -49,6 +49,7 @@ from m5.util.convert import toMemorySize
 from caches import (
     attach_initiator_cache,
     attach_shared_caches,
+    build_caches_for_traffic_classes,
     collect_cache_metrics,
     normalize_caches_config,
 )
@@ -203,6 +204,8 @@ def profiles_for_args(args):
         )
     for role in ROLES:
         overrides[role].pop("num_blocks", None)
+        overrides[role].pop("traffic_class", None)
+        overrides[role].pop("reuse_mode", None)
     size = getattr(args, "workload_size", None)
     preset = None if size in (None, "", "default") else size
     return resolve_profiles(args.workload_type, args.kernel, overrides, preset=preset)
@@ -420,7 +423,9 @@ def validate(args):
         )
 
     memory_size = toMemorySize(args.mem_size)
-    if getattr(args, "caches_config", None) is not None:
+    if getattr(args, "caches_config", None) == "auto":
+        args.caches_config = build_caches_for_traffic_classes(args.initiator_configs)
+    elif getattr(args, "caches_config", None) is not None:
         args.caches_config = normalize_caches_config(args.caches_config, ROLES)
     profiles = profiles_for_args(args)
     scheduled_roles = [r for r in profiles if _uses_schedule_engine(args, r)]
@@ -829,7 +834,15 @@ def main():
                         os.path.join(output_dir, f"{name}_summary.json"))
         if os.path.exists(summary_path):
             with open(summary_path, encoding="utf-8") as stream:
-                result["initiators"][name] = json.load(stream)
+                summary_data = json.load(stream)
+            tc = None
+            if getattr(args, "normalized_system_spec", None):
+                tc = args.normalized_system_spec["initiators"].get(name, {}).get("traffic_class")
+            else:
+                tc = (args.initiator_configs.get(name) or {}).get("traffic_class")
+            if tc and "traffic_class" not in summary_data:
+                summary_data["traffic_class"] = tc
+            result["initiators"][name] = summary_data
     result["agents"] = result["initiators"]
     aggregate = {"initiators": enabled, "agents": enabled,
                  "requests": {}, "payload": {},

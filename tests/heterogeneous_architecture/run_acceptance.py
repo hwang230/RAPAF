@@ -318,7 +318,17 @@ def check_custom_caches(gem5, root):
         assert cname in caches, (cname, caches.keys())
         assert caches[cname]["overall_accesses"] > 0, (cname, caches[cname])
 
-    # 2. Reject split cache on 1-port initiator and write_through policy
+    # 2. Config A traffic-class auto caches (dsp_l1 + mcu_l1, uncached npu)
+    auto_manifest = ROOT / "experiments" / "cases" / "qwen-slm-auto-qos.json"
+    auto_summaries = run(gem5, root, "slm-auto-qos", "--config", str(auto_manifest))
+    assert auto_summaries["npu"]["verification_passed"]
+    with (root / "slm-auto-qos" / "memory_metrics.json").open() as handle:
+        auto_met = json.load(handle)
+    assert set(auto_met.get("caches", {}).keys()) == {"dsp_l1", "mcu_l1"}, auto_met.get("caches")
+    assert auto_met["initiators"]["dsp"]["traffic_class"] == "latency_sensitive"
+    assert auto_met["initiators"]["npu"]["traffic_class"] == "bandwidth_starving"
+
+    # 3. Reject split cache on 1-port initiator and write_through policy
     for bad_name, bad_cache in (
         ("bad-wt", {"initiators": {"npu": {"l1": {"size": "32KiB", "write_policy": "write_through"}}}}),
         ("bad-split", {"initiators": {"npu": {"structure": "split", "l1i": {"size": "32KiB"}, "l1d": {"size": "32KiB"}}}}),
